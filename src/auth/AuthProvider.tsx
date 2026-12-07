@@ -1,0 +1,152 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type PropsWithChildren,
+} from "react";
+import type { Session, User } from "@supabase/supabase-js";
+import { requireSupabase, supabase } from "@/lib/supabase";
+import type { InstitutionMember } from "@/types/database";
+
+type AuthState = {
+  session: Session | null;
+  user: User | null;
+  memberships: InstitutionMember[];
+  loading: boolean;
+  refreshMemberships: () => Promise<void>;
+  signIn: (email: string, password: string) => Promise<void>;
+  signUp: (email: string, password: string, displayName: string) => Promise<void>;
+  signOut: () => Promise<void>;
+  requestPasswordReset: (email: string) => Promise<void>;
+};
+
+const AuthContext = createContext<AuthState | null>(null);
+
+export function AuthProvider({ children }: PropsWithChildren) {
+  const [session, setSession] = useState<Session | null>(null);
+  const [memberships, setMemberships] = useState<InstitutionMember[]>([]);
+  const [loading, setLoading] = useState(Boolean(supabase));
+
+  const refreshMemberships = useCallback(async () => {
+    const client = requireSupabase();
+    const { data: authData } = await client.auth.getUser();
+    if (!authData.user) {
+      setMemberships([]);
+      return;
+    }
+
+    const { data, error } = await client
+      .from("institution_members")
+      .select("*")
+      .eq("user_id", authData.user.id)
+      .eq("status", "active");
+    if (error) throw error;
+    setMemberships(data);
+  }, []);
+
+  useEffect(() => {
+    if (!supabase) {
+      setLoading(false);
+      return;
+    }
+
+    let active = true;
+    void supabase.auth.getSession().then(async ({ data, error }) => {
+      if (error) {
+        console.error("Could not restore the authentication session.", error);
+      }
+      if (!active) return;
+      setSession(data.session);
+      try {
+        if (data.session) await refreshMemberships();
+      } catch (membershipError) {
+        console.error("Could not load institution memberships.", membershipError);
+      } finally {
+        if (active) setLoading(false);
+      }
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+      if (!nextSession) {
+        setMemberships([]);
+        setLoading(false);
+        return;
+      }
+      queueMicrotask(() => {
+        void refreshMemberships().catch((error: unknown) => {
+          console.error("Could not refresh institution memberships.", error);
+        });
+      });
+    });
+
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [refreshMemberships]);
+
+  const signIn = useCallback(async (email: string, password: string) => {
+    const { error } = await requireSupabase().auth.signInWithPassword({ email, password });
+    if (error) throw error;
+  }, []);
+
+  const signUp = useCallback(
+    async (email: string, password: string, displayName: string) => {
+      const { error } = await requireSupabase().auth.signUp({
+        email,
+        password,
+        options: { data: { display_name: displayName } },
+      });
+      if (error) throw error;
+    },
+    [],
+  );
+
+  const signOut = useCallback(async () => {
+    const { error } = await requireSupabase().auth.signOut();
+    if (error) throw error;
+  }, []);
+
+  const requestPasswordReset = useCallback(async (email: string) => {
+    const { error } = await requireSupabase().auth.resetPasswordForEmail(email, {
+      redirectTo: `${window.location.origin}/reset-password`,
+    });
+    if (error) throw error;
+  }, []);
+
+  const value = useMemo<AuthState>(
+    () => ({
+      session,
+      user: session?.user ?? null,
+      memberships,
+      loading,
+      refreshMemberships,
+      signIn,
+      signUp,
+      signOut,
+      requestPasswordReset,
+    }),
+    [
+      session,
+      memberships,
+      loading,
+      refreshMemberships,
+      signIn,
+      signUp,
+      signOut,
+      requestPasswordReset,
+    ],
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth() {
+  const context = useContext(AuthContext);
+  if (!context) throw new Error("useAuth must be used within AuthProvider.");
+  return context;
+}

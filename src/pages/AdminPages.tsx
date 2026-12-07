@@ -1,0 +1,910 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { QRCodeSVG } from "qrcode.react";
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { useParams } from "react-router-dom";
+import { Button, Card, ConfirmDialog, EmptyState, ErrorState, FormField, LoadingState, PageTitle, StatusBadge } from "@/components/ui";
+import { useAuth } from "@/auth/AuthProvider";
+import { MapCanvas } from "@/components/MapCanvas";
+import { getCampus, getMapImageUrl, listMapMarkers } from "@/services/campus";
+import { requireSupabase } from "@/lib/supabase";
+
+type AdminResource = "buildings" | "floors" | "facilities" | "rooms" | "users";
+type AdminRecord = {
+  id: string;
+  name: string;
+  detail: string;
+  status: string;
+  code?: string;
+  buildingId?: string;
+  floorId?: string;
+  category?: string;
+  role?: "student" | "faculty" | "campus_admin";
+  userId?: string;
+};
+type AdminValues = {
+  name: string;
+  code: string;
+  description: string;
+  category: string;
+  buildingId: string;
+  floorId: string;
+  level: string;
+  userId: string;
+  role: "student" | "faculty" | "campus_admin";
+};
+
+const resourceTitles: Record<AdminResource, string> = {
+  buildings: "Buildings",
+  floors: "Floors",
+  facilities: "Facilities",
+  rooms: "Rooms",
+  users: "User management",
+};
+
+async function loadAdminRecords(resource: AdminResource, campusId: string): Promise<AdminRecord[]> {
+  const client = requireSupabase();
+  switch (resource) {
+    case "buildings": {
+      const { data, error } = await client.from("buildings").select("id,name,code,address").eq("campus_id", campusId).order("name");
+      if (error) throw error;
+      return data.map((item) => ({ id: item.id, name: item.name, detail: item.code ?? item.address ?? "", code: item.code ?? "", status: "Active" }));
+    }
+    case "floors": {
+      const { data, error } = await client.from("floors").select("id,name,level,building_id").eq("campus_id", campusId).order("level");
+      if (error) throw error;
+      const buildingIds = [...new Set(data.map((item) => item.building_id))];
+      const buildings = buildingIds.length
+        ? await client.from("buildings").select("id,name").in("id", buildingIds)
+        : { data: [], error: null };
+      if (buildings.error) throw buildings.error;
+      const names = new Map((buildings.data ?? []).map((item) => [item.id, item.name]));
+      return data.map((item) => ({ id: item.id, name: item.name, detail: `${names.get(item.building_id) ?? "Building"} · Level ${item.level}`, buildingId: item.building_id, status: "Active" }));
+    }
+    case "facilities": {
+      const { data, error } = await client.from("facilities").select("id,name,category,availability").eq("campus_id", campusId).order("name");
+      if (error) throw error;
+      return data.map((item) => ({ id: item.id, name: item.name, detail: item.category, category: item.category, status: item.availability }));
+    }
+    case "rooms": {
+      const { data, error } = await client.from("rooms").select("id,name,code,floor_id").eq("campus_id", campusId).order("name");
+      if (error) throw error;
+      const floorIds = [...new Set(data.map((item) => item.floor_id))];
+      const floors = floorIds.length
+        ? await client.from("floors").select("id,name,level").in("id", floorIds)
+        : { data: [], error: null };
+      if (floors.error) throw floors.error;
+      const names = new Map((floors.data ?? []).map((item) => [item.id, `${item.name} · Level ${item.level}`]));
+      return data.map((item) => ({ id: item.id, name: item.name, detail: `${item.code} · ${names.get(item.floor_id) ?? "Floor"}`, code: item.code, floorId: item.floor_id, status: "Listed" }));
+    }
+    case "users": {
+      const { data, error } = await client.from("institution_members")
+        .select("id,user_id,role,status,campus_id")
+        .eq("campus_id", campusId)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      const userIds = [...new Set(data.map((item) => item.user_id))];
+      const profiles = userIds.length
+        ? await client.from("profiles").select("id,display_name").in("id", userIds)
+        : { data: [], error: null };
+      if (profiles.error) throw profiles.error;
+      const names = new Map((profiles.data ?? []).map((item) => [item.id, item.display_name]));
+      return data.map((item) => ({ id: item.id, name: names.get(item.user_id) ?? item.user_id, detail: item.role, role: item.role, userId: item.user_id, status: item.status }));
+    }
+  }
+}
+
+async function saveAdminRecord(resource: AdminResource, campusId: string, values: AdminValues, recordId?: string) {
+  const client = requireSupabase();
+  const { data: campus, error: campusError } = await client.from("campuses").select("institution_id").eq("id", campusId).single();
+  if (campusError) throw campusError;
+
+  if (resource === "users") {
+    if (recordId) {
+      const { error } = await client.from("institution_members").update({ role: values.role }).eq("id", recordId);
+      if (error) throw error;
+    } else {
+      const { error } = await client.from("institution_members").insert({
+        institution_id: campus.institution_id,
+        campus_id: campusId,
+        user_id: values.userId,
+        role: values.role,
+        status: "active",
+      });
+      if (error) throw error;
+    }
+    return;
+  }
+
+  if (resource === "buildings") {
+    const fields = { name: values.name, code: values.code || null, description: values.description || null };
+    const result = recordId
+      ? await client.from("buildings").update(fields).eq("id", recordId).eq("campus_id", campusId)
+      : await client.from("buildings").insert({ ...fields, institution_id: campus.institution_id, campus_id: campusId, address: null, is_public: true });
+    if (result.error) throw result.error;
+    return;
+  }
+  if (resource === "floors") {
+    const fields = { name: values.name, level: Number(values.level), building_id: values.buildingId };
+    const result = recordId
+      ? await client.from("floors").update(fields).eq("id", recordId).eq("campus_id", campusId)
+      : await client.from("floors").insert({ ...fields, institution_id: campus.institution_id, campus_id: campusId, map_id: null });
+    if (result.error) throw result.error;
+    return;
+  }
+  if (resource === "facilities") {
+    const fields = { name: values.name, category: values.category, description: values.description || null };
+    const result = recordId
+      ? await client.from("facilities").update(fields).eq("id", recordId).eq("campus_id", campusId)
+      : await client.from("facilities").insert({
+          ...fields, institution_id: campus.institution_id, campus_id: campusId,
+          building_id: values.buildingId || null, floor_id: values.floorId || null,
+          room_id: null, availability: "open", opening_hours: null, is_public: true,
+        });
+    if (result.error) throw result.error;
+    return;
+  }
+  const fields = { name: values.name, code: values.code, floor_id: values.floorId };
+  const result = recordId
+    ? await client.from("rooms").update(fields).eq("id", recordId).eq("campus_id", campusId)
+    : await client.from("rooms").insert({
+        ...fields, institution_id: campus.institution_id, campus_id: campusId,
+        building_id: values.buildingId, department: null, is_public: true,
+      });
+  if (result.error) throw result.error;
+}
+
+async function deleteAdminRecord(resource: AdminResource, campusId: string, recordId: string) {
+  const client = requireSupabase();
+  const table = resource === "users" ? "institution_members" : resource;
+  let result: { error: { message: string } | null };
+  switch (table) {
+    case "buildings":
+      result = await client.from("buildings").delete().eq("id", recordId).eq("campus_id", campusId);
+      break;
+    case "floors":
+      result = await client.from("floors").delete().eq("id", recordId).eq("campus_id", campusId);
+      break;
+    case "facilities":
+      result = await client.from("facilities").delete().eq("id", recordId).eq("campus_id", campusId);
+      break;
+    case "rooms":
+      result = await client.from("rooms").delete().eq("id", recordId).eq("campus_id", campusId);
+      break;
+    case "institution_members":
+      result = await client.from("institution_members").delete().eq("id", recordId).eq("campus_id", campusId);
+      break;
+  }
+  const { error } = result;
+  if (error) throw error;
+}
+
+export function AdminDashboardPage() {
+  const { campusId = "" } = useParams();
+  const dashboard = useQuery({
+    queryKey: ["admin-overview", campusId],
+    queryFn: async () => {
+      const client = requireSupabase();
+      const [{ count: buildings, error: buildingError }, { count: floors, error: floorError }, { count: facilities, error: facilityError }, { count: users, error: usersError }, { data: feedback, error: feedbackError }] = await Promise.all([
+        client.from("buildings").select("id", { count: "exact", head: true }).eq("campus_id", campusId),
+        client.from("floors").select("id", { count: "exact", head: true }).eq("campus_id", campusId),
+        client.from("facilities").select("id", { count: "exact", head: true }).eq("campus_id", campusId),
+        client.from("institution_members").select("id", { count: "exact", head: true }).eq("campus_id", campusId),
+        client.from("feedback").select("id,subject,status,created_at").eq("campus_id", campusId).order("created_at", { ascending: false }).limit(5),
+      ]);
+      for (const error of [buildingError, floorError, facilityError, usersError, feedbackError]) if (error) throw error;
+      return { buildings: buildings ?? 0, floors: floors ?? 0, facilities: facilities ?? 0, users: users ?? 0, feedback: feedback ?? [] };
+    },
+    enabled: Boolean(campusId),
+  });
+  return (
+    <>
+      <PageTitle title="Campus overview" description="Monitor campus data, map activity, and feedback in one place." actions={<Button to={`/admin/${campusId}/map`}>Open map editor</Button>} />
+      {dashboard.isLoading && <LoadingState />}
+      {dashboard.error && <ErrorState error={dashboard.error} />}
+      {dashboard.data && <>
+        <div className="metric-grid">
+          <Metric label="Buildings" value={dashboard.data.buildings} />
+          <Metric label="Floors" value={dashboard.data.floors} />
+          <Metric label="Facilities" value={dashboard.data.facilities} />
+          <Metric label="Campus memberships" value={dashboard.data.users} />
+        </div>
+        <div className="dashboard-columns">
+          <Card><h2>Recent campus feedback</h2>{dashboard.data.feedback.map((item) => <div className="list-row" key={item.id}><strong>{item.subject}</strong><StatusBadge>{item.status}</StatusBadge></div>)}{!dashboard.data.feedback.length && <p className="muted">No feedback has been submitted.</p>}<Button to={`/admin/${campusId}/feedback`} variant="secondary">Open feedback inbox</Button></Card>
+          <Card><h2>Administration</h2><p>Manage campus records, maps, feedback, and reporting from the workspace navigation.</p><Button to={`/admin/${campusId}/buildings`} variant="secondary">Manage buildings</Button></Card>
+        </div>
+      </>}
+    </>
+  );
+}
+
+function Metric({ label, value }: { label: string; value: number }) {
+  return <Card className="metric-card"><span className="muted">{label}</span><strong>{value.toLocaleString()}</strong></Card>;
+}
+
+export function AdminResourcePage({ resource }: { resource: AdminResource }) {
+  const { campusId = "" } = useParams();
+  const client = useQueryClient();
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [selected, setSelected] = useState<AdminRecord | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<AdminRecord | null>(null);
+  const [errorText, setErrorText] = useState("");
+  const rows = useQuery({
+    queryKey: ["admin-records", resource, campusId],
+    queryFn: () => loadAdminRecords(resource, campusId),
+    enabled: Boolean(campusId),
+  });
+  const save = useMutation({
+    mutationFn: (values: AdminValues) => saveAdminRecord(resource, campusId, values, selected?.id),
+    onSuccess: () => {
+      setDialogOpen(false);
+      setSelected(null);
+      setErrorText("");
+      void client.invalidateQueries({ queryKey: ["admin-records", resource, campusId] });
+    },
+    onError: (error) => setErrorText(error instanceof Error ? error.message : "The record could not be saved."),
+  });
+  const remove = useMutation({
+    mutationFn: (row: AdminRecord) => deleteAdminRecord(resource, campusId, row.id),
+    onSuccess: () => {
+      setDeleteTarget(null);
+      setErrorText("");
+      void client.invalidateQueries({ queryKey: ["admin-records", resource, campusId] });
+    },
+    onError: (error) => setErrorText(error instanceof Error ? error.message : "The record could not be deleted."),
+  });
+  return (
+    <>
+      <PageTitle title={resourceTitles[resource]} description={`Manage ${resourceTitles[resource].toLowerCase()} for this campus.`} actions={
+        <Button onClick={() => { setSelected(null); setDialogOpen(true); }}>Add {resource === "users" ? "member" : resource.slice(0, -1)}</Button>
+      } />
+      {errorText && <ErrorState error={errorText} />}
+      {rows.isLoading && <LoadingState />}
+      {rows.error && <ErrorState error={rows.error} />}
+      {rows.data && !rows.data.length && <EmptyState title={`No ${resourceTitles[resource].toLowerCase()} yet`} description="Create the first record to make it available in the campus directory." />}
+      {rows.data?.length ? (
+        <Card className="table-card">
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Name</th><th>Details</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>{rows.data.map((row) => <tr key={row.id}><td>{row.name}</td><td>{row.detail}</td><td><StatusBadge>{row.status}</StatusBadge></td><td className="table-actions"><Button variant="secondary" onClick={() => { setSelected(row); setDialogOpen(true); }}>Edit</Button><Button variant="danger" onClick={() => setDeleteTarget(row)}>Delete</Button></td></tr>)}</tbody>
+            </table>
+          </div>
+        </Card>
+      ) : null}
+      {dialogOpen && <AdminRecordDialog resource={resource} record={selected} campusId={campusId} busy={save.isPending} errorText={errorText} onClose={() => { setDialogOpen(false); setErrorText(""); }} onSave={(values) => save.mutate(values)} />}
+      {deleteTarget && <ConfirmDialog title={`Delete ${deleteTarget.name}?`} message="This action may be blocked if related campus records still reference this item." confirmLabel="Delete" busy={remove.isPending} onCancel={() => setDeleteTarget(null)} onConfirm={() => remove.mutate(deleteTarget)} />}
+    </>
+  );
+}
+
+function AdminRecordDialog({
+  resource,
+  record,
+  campusId,
+  busy,
+  errorText,
+  onClose,
+  onSave,
+}: {
+  resource: AdminResource;
+  record: AdminRecord | null;
+  campusId: string;
+  busy: boolean;
+  errorText: string;
+  onClose: () => void;
+  onSave: (values: AdminValues) => void;
+}) {
+  const [buildings, setBuildings] = useState<Array<{ id: string; name: string }>>([]);
+  const [floors, setFloors] = useState<Array<{ id: string; name: string }>>([]);
+  const [dataError, setDataError] = useState("");
+  useEffect(() => {
+    if (!["floors", "facilities", "rooms"].includes(resource)) return;
+    let active = true;
+    void (async () => {
+      const client = requireSupabase();
+      const { data: buildingData, error: buildingError } = await client.from("buildings").select("id,name").eq("campus_id", campusId).order("name");
+      if (!active) return;
+      if (buildingError) { setDataError(buildingError.message); return; }
+      setBuildings(buildingData);
+      const { data: floorData, error: floorError } = await client.from("floors").select("id,name").eq("campus_id", campusId).order("level");
+      if (!active) return;
+      if (floorError) setDataError(floorError.message);
+      else setFloors(floorData);
+    })();
+    return () => { active = false; };
+  }, [campusId, resource]);
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    onSave({
+      name: String(form.get("name") ?? "").trim(),
+      code: String(form.get("code") ?? "").trim(),
+      description: String(form.get("description") ?? "").trim(),
+      category: String(form.get("category") ?? "Academic").trim(),
+      buildingId: String(form.get("buildingId") ?? ""),
+      floorId: String(form.get("floorId") ?? ""),
+      level: String(form.get("level") ?? "0"),
+      userId: String(form.get("userId") ?? "").trim(),
+      role: String(form.get("role") ?? "student") as AdminValues["role"],
+    });
+  }
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
+      <section aria-modal="true" className="dialog form-dialog" role="dialog" onMouseDown={(event) => event.stopPropagation()}>
+        <div className="section-heading compact"><h2>{record ? "Edit" : "Add"} {resourceTitles[resource].replace(/s$/, "")}</h2><Button variant="ghost" onClick={onClose}>Close</Button></div>
+        {(errorText || dataError) && <ErrorState error={errorText || dataError} />}
+        <form className="form-stack" onSubmit={submit}>
+          {resource === "users" ? <>
+            <FormField label="Existing user's auth UUID"><input defaultValue={record?.userId ?? ""} disabled={Boolean(record)} name="userId" required /></FormField>
+            <FormField label="Role"><select defaultValue={record?.detail ?? "student"} name="role"><option value="student">Student</option><option value="faculty">Faculty</option><option value="campus_admin">Campus administrator</option></select></FormField>
+          </> : <>
+              <FormField label={resource === "rooms" ? "Room name" : "Name"}><input defaultValue={record?.name ?? ""} name="name" required /></FormField>
+              {(resource === "buildings" || resource === "rooms") && <FormField label={resource === "rooms" ? "Room code" : "Building code"}><input defaultValue={record?.code ?? ""} name="code" /></FormField>}
+            {resource === "floors" && <FormField label="Level"><input name="level" required type="number" /></FormField>}
+            {resource === "facilities" && <FormField label="Category"><input defaultValue={record?.category ?? ""} name="category" required /></FormField>}
+            {(resource === "floors" || resource === "rooms" || resource === "facilities") && <FormField label="Building"><select defaultValue={record?.buildingId ?? ""} name="buildingId" required><option value="">Select a building</option>{buildings.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
+            {resource === "rooms" && <FormField label="Floor"><select defaultValue={record?.floorId ?? ""} name="floorId" required><option value="">Select a floor</option>{floors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
+            {resource === "facilities" && <FormField label="Floor (optional)"><select defaultValue="" name="floorId"><option value="">No floor</option>{floors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
+            <FormField label="Description"><textarea defaultValue="" name="description" rows={3} /></FormField>
+          </>}
+          <Button disabled={busy || Boolean(dataError)} type="submit">{busy ? "Saving…" : "Save"}</Button>
+        </form>
+      </section>
+    </div>
+  );
+}
+
+export function MapManagementPage() {
+  const { campusId = "" } = useParams();
+  const queryClient = useQueryClient();
+  const [selectedMapId, setSelectedMapId] = useState("");
+  const [buildingId, setBuildingId] = useState("");
+  const [mapType, setMapType] = useState<"outdoor" | "floor">("outdoor");
+  const [floorId, setFloorId] = useState("");
+  const [placementMode, setPlacementMode] = useState<"building" | "route">("building");
+  const [routeNodeType, setRouteNodeType] = useState<"entrance" | "junction" | "room" | "elevator" | "stairs" | "other">("entrance");
+  const [routeNodeLabel, setRouteNodeLabel] = useState("");
+  const [fromNodeId, setFromNodeId] = useState("");
+  const [toNodeId, setToNodeId] = useState("");
+  const [distance, setDistance] = useState("10");
+  const [accessible, setAccessible] = useState(true);
+  const [bidirectional, setBidirectional] = useState(true);
+  const [connectionType, setConnectionType] = useState<"walkway" | "stairs" | "elevator" | "ramp" | "door" | "other">("walkway");
+  const [message, setMessage] = useState("");
+  const campus = useQuery({ queryKey: ["campus", campusId], queryFn: () => getCampus(campusId) });
+  const data = useQuery({
+    queryKey: ["admin-maps", campusId],
+    queryFn: async () => {
+      const client = requireSupabase();
+      const [
+        { data: maps, error: mapError },
+        { data: buildings, error: buildingError },
+        { data: floors, error: floorError },
+      ] = await Promise.all([
+        client.from("campus_maps").select("*").eq("campus_id", campusId).order("created_at", { ascending: false }),
+        client.from("buildings").select("id,name").eq("campus_id", campusId).order("name"),
+        client.from("floors").select("id,name,level,building_id").eq("campus_id", campusId).order("level"),
+      ]);
+      if (mapError) throw mapError;
+      if (buildingError) throw buildingError;
+      if (floorError) throw floorError;
+      return { maps, buildings, floors };
+    },
+    enabled: Boolean(campusId),
+  });
+  const selectedMap = data.data?.maps.find((item) => item.id === selectedMapId) ?? data.data?.maps[0];
+  const image = useQuery({
+    queryKey: ["map-image", selectedMap?.image_path],
+    queryFn: () => getMapImageUrl(selectedMap!.image_path!),
+    enabled: Boolean(selectedMap?.image_path),
+  });
+  const markers = useQuery({
+    queryKey: ["map-markers", selectedMap?.id],
+    queryFn: () => listMapMarkers(selectedMap!.id),
+    enabled: Boolean(selectedMap?.id),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["admin-maps", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["map-markers", selectedMap?.id] });
+  };
+  const upload = useMutation({
+    mutationFn: async (file: File) => {
+      if (!campus.data) throw new Error("Campus details are unavailable.");
+      if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) throw new Error("Upload a PNG, JPEG, or WebP map image.");
+      if (file.size > 10 * 1024 * 1024) throw new Error("Map images must be 10 MB or smaller.");
+      if (mapType === "floor" && !floorId) throw new Error("Choose a floor before uploading an indoor map.");
+      const dimensions = await readImageDimensions(file);
+      const path = `${campus.data.institution_id}/${campusId}/${crypto.randomUUID()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      const client = requireSupabase();
+      const { error: uploadError } = await client.storage.from("campus-maps").upload(path, file, { contentType: file.type, upsert: false });
+      if (uploadError) throw uploadError;
+      const { data: map, error } = await client.from("campus_maps").insert({
+        institution_id: campus.data.institution_id,
+        campus_id: campusId,
+        floor_id: mapType === "floor" ? floorId : null,
+        name: file.name,
+        map_type: mapType,
+        image_path: path,
+        image_width: dimensions.width,
+        image_height: dimensions.height,
+        is_public: false,
+        is_published: false,
+      }).select("id").single();
+      if (error) {
+        const { error: cleanupError } = await client.storage.from("campus-maps").remove([path]);
+        if (cleanupError) throw new Error(`${error.message}; uploaded file cleanup failed: ${cleanupError.message}`);
+        throw error;
+      }
+      return map.id;
+    },
+    onSuccess: (mapId) => { setSelectedMapId(mapId); setMessage("Map uploaded as a draft."); refresh(); },
+    onError: (error) => setMessage(`Could not upload map: ${error instanceof Error ? error.message : "unexpected upload error."}`),
+  });
+  const publish = useMutation({
+    mutationFn: async () => {
+      if (!selectedMap) throw new Error("Select a map first.");
+      const { error } = await requireSupabase().rpc("publish_campus_map", { target_map_id: selectedMap.id });
+      if (error) throw error;
+    },
+    onSuccess: () => { setMessage("Map published."); refresh(); },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not publish map."),
+  });
+  const addMarker = useMutation({
+    mutationFn: async (point: { x: number; y: number }) => {
+      if (!selectedMap || !buildingId || !campus.data) throw new Error("Select a map and building before placing a marker.");
+      const { error } = await requireSupabase().from("map_markers").insert({
+        institution_id: campus.data.institution_id,
+        campus_id: campusId,
+        map_id: selectedMap.id,
+        building_id: buildingId,
+        floor_id: selectedMap.floor_id,
+        room_id: null,
+        facility_id: null,
+        label: data.data?.buildings.find((item) => item.id === buildingId)?.name ?? "Building",
+        x: Math.max(0, Math.min(1, point.x)),
+        y: Math.max(0, Math.min(1, point.y)),
+        marker_type: "building",
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => { setMessage("Marker saved."); refresh(); },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not save marker."),
+  });
+  const moveMarker = useMutation({
+    mutationFn: async ({ markerId, point }: { markerId: string; point: { x: number; y: number } }) => {
+      const { error } = await requireSupabase().from("map_markers").update({
+        x: point.x,
+        y: point.y,
+      }).eq("id", markerId).eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => { setMessage("Marker position saved."); refresh(); },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not move marker."),
+  });
+  const removeMarker = useMutation({
+    mutationFn: async (id: string) => {
+      const { error } = await requireSupabase().from("map_markers").delete().eq("id", id);
+      if (error) throw error;
+    },
+    onSuccess: refresh,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not remove marker."),
+  });
+  const routeNodes = useQuery({
+    queryKey: ["admin-route-nodes", selectedMap?.id],
+    queryFn: async () => {
+      const { data, error } = await requireSupabase().from("route_nodes").select("*")
+        .eq("map_id", selectedMap!.id).order("created_at");
+      if (error) throw error;
+      return data;
+    },
+    enabled: Boolean(selectedMap?.id),
+  });
+  const routeEdges = useQuery({
+    queryKey: ["admin-route-edges", campusId],
+    queryFn: async () => {
+      const { data, error } = await requireSupabase().from("route_edges").select("*")
+        .eq("campus_id", campusId).order("created_at", { ascending: false });
+      if (error) throw error;
+      return data;
+    },
+    enabled: Boolean(campusId),
+  });
+  const addRouteNode = useMutation({
+    mutationFn: async (point: { x: number; y: number }) => {
+      if (!selectedMap || !campus.data) throw new Error("Select a map before placing a route node.");
+      const { error } = await requireSupabase().from("route_nodes").insert({
+        institution_id: campus.data.institution_id,
+        campus_id: campusId,
+        map_id: selectedMap.id,
+        building_id: selectedMap.floor_id
+          ? data.data?.floors.find((floor) => floor.id === selectedMap.floor_id)?.building_id ?? null
+          : null,
+        floor_id: selectedMap.floor_id,
+        marker_id: null,
+        label: routeNodeLabel.trim() || routeNodeType,
+        node_type: routeNodeType,
+        x: Math.max(0, Math.min(1, point.x)),
+        y: Math.max(0, Math.min(1, point.y)),
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setRouteNodeLabel("");
+      setMessage("Navigation node saved.");
+      void queryClient.invalidateQueries({ queryKey: ["admin-route-nodes", selectedMap?.id] });
+    },
+    onError: (error) => setMessage(`Could not save route node: ${error instanceof Error ? error.message : "unexpected error."}`),
+  });
+  const moveRouteNode = useMutation({
+    mutationFn: async ({ nodeId, point }: { nodeId: string; point: { x: number; y: number } }) => {
+      const { error } = await requireSupabase().from("route_nodes").update({
+        x: point.x,
+        y: point.y,
+      }).eq("id", nodeId).eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setMessage("Navigation node position saved.");
+      void queryClient.invalidateQueries({ queryKey: ["admin-route-nodes", selectedMap?.id] });
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not move route node."),
+  });
+  const addRouteEdge = useMutation({
+    mutationFn: async () => {
+      const fromNode = routeNodes.data?.find((node) => node.id === fromNodeId);
+      const toNode = routeNodes.data?.find((node) => node.id === toNodeId);
+      const distanceMeters = Number(distance);
+      if (!fromNode || !toNode || !campus.data) throw new Error("Choose two navigation nodes.");
+      if (fromNode.id === toNode.id) throw new Error("Choose different start and end nodes.");
+      if (!Number.isFinite(distanceMeters) || distanceMeters <= 0) throw new Error("Distance must be greater than zero.");
+      const { error } = await requireSupabase().from("route_edges").insert({
+        institution_id: campus.data.institution_id,
+        campus_id: campusId,
+        from_node_id: fromNode.id,
+        to_node_id: toNode.id,
+        distance_m: distanceMeters,
+        is_accessible: accessible,
+        connection_type: connectionType,
+        is_bidirectional: bidirectional,
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setMessage("Navigation connection saved.");
+      void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] });
+    },
+    onError: (error) => setMessage(`Could not save navigation connection: ${error instanceof Error ? error.message : "unexpected error."}`),
+  });
+  const removeRouteEdge = useMutation({
+    mutationFn: async (edgeId: string) => {
+      const { error } = await requireSupabase().from("route_edges").delete().eq("id", edgeId).eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] }),
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not remove navigation connection."),
+  });
+  const displayMarkers = [
+    ...(markers.data ?? []),
+    ...(routeNodes.data ?? []).map((node) => ({
+      id: `route:${node.id}`,
+      x: node.x,
+      y: node.y,
+      label: node.label ?? node.node_type,
+      marker_type: "route",
+    })),
+  ];
+  const currentNodeIds = new Set((routeNodes.data ?? []).map((node) => node.id));
+  const currentEdges = routeEdges.data?.filter((edge) => currentNodeIds.has(edge.from_node_id) && currentNodeIds.has(edge.to_node_id)) ?? [];
+
+  if (data.isLoading || campus.isLoading) return <LoadingState />;
+  if (data.error || campus.error || routeNodes.error || routeEdges.error) return <ErrorState error={data.error ?? campus.error ?? routeNodes.error ?? routeEdges.error} />;
+  return (
+    <>
+      <PageTitle title="Map management" description="Manage outdoor and floor maps, location markers, and walking routes." />
+      <Card className="form-stack">
+        {message && <p className={message.includes("failed") || message.includes("Could not") ? "alert alert-error" : "alert alert-success"} role="status">{message}</p>}
+        <div className="route-form">
+          <FormField label="Map type">
+            <select onChange={(event) => setMapType(event.target.value as "outdoor" | "floor")} value={mapType}>
+              <option value="outdoor">Outdoor campus map</option>
+              <option value="floor">Indoor floor map</option>
+            </select>
+          </FormField>
+          {mapType === "floor" && <FormField label="Floor">
+            <select onChange={(event) => setFloorId(event.target.value)} value={floorId}>
+              <option value="">Choose a floor</option>
+              {data.data?.floors.map((floor) => <option key={floor.id} value={floor.id}>{floor.name} · Level {floor.level}</option>)}
+            </select>
+          </FormField>}
+        </div>
+        <FormField label="Upload map image (PNG, JPEG, WebP; up to 10 MB)">
+          <input accept="image/png,image/jpeg,image/webp" type="file" onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            if (file) upload.mutate(file);
+            event.currentTarget.value = "";
+          }} />
+        </FormField>
+        {upload.isPending && <LoadingState label="Uploading map…" />}
+        {data.data?.maps.length ? (
+          <>
+            <FormField label="Campus map">
+              <select value={selectedMap?.id ?? ""} onChange={(event) => setSelectedMapId(event.target.value)}>
+                {data.data.maps.map((map) => <option key={map.id} value={map.id}>{map.name} · {map.map_type === "floor" ? "Floor plan" : "Outdoor"} · {map.is_published ? "Published" : "Draft"}</option>)}
+              </select>
+            </FormField>
+            <div className="form-actions"><StatusBadge>{selectedMap?.is_published ? "Published" : "Draft"}</StatusBadge><Button disabled={!selectedMap?.image_path || publish.isPending} onClick={() => publish.mutate()}>Publish map</Button></div>
+            {image.isLoading && <LoadingState label="Loading map preview…" />}
+            {image.error && <ErrorState error={image.error} />}
+            <div className="form-actions">
+              <Button variant={placementMode === "building" ? "primary" : "secondary"} onClick={() => setPlacementMode("building")}>Place building marker</Button>
+              <Button variant={placementMode === "route" ? "primary" : "secondary"} onClick={() => setPlacementMode("route")}>Place route node</Button>
+            </div>
+            {placementMode === "building" && !!data.data?.buildings.length && (
+              <FormField label="Building to place">
+                <select value={buildingId} onChange={(event) => setBuildingId(event.target.value)}>
+                  <option value="">Choose a building</option>
+                  {data.data.buildings.filter((building) => !selectedMap?.floor_id || data.data.floors.some((floor) => floor.id === selectedMap.floor_id && floor.building_id === building.id)).map((building) => <option key={building.id} value={building.id}>{building.name}</option>)}
+                </select>
+              </FormField>
+            )}
+            {placementMode === "route" && (
+              <div className="route-form">
+                <FormField label="Node type">
+                  <select onChange={(event) => setRouteNodeType(event.target.value as typeof routeNodeType)} value={routeNodeType}>
+                    {["entrance", "junction", "room", "elevator", "stairs", "other"].map((item) => <option key={item} value={item}>{item}</option>)}
+                  </select>
+                </FormField>
+                <FormField label="Node label"><input onChange={(event) => setRouteNodeLabel(event.target.value)} value={routeNodeLabel} /></FormField>
+              </div>
+            )}
+            {image.data && markers.data && routeNodes.data && (
+              <MapCanvas
+                imageUrl={image.data}
+                markers={displayMarkers}
+                onMapClick={(point) => placementMode === "building" ? addMarker.mutate(point) : addRouteNode.mutate(point)}
+                onMarkerMove={(id, point) => id.startsWith("route:")
+                  ? moveRouteNode.mutate({ nodeId: id.slice(6), point })
+                  : moveMarker.mutate({ markerId: id, point })}
+              />
+            )}
+            {!data.data?.buildings.length && <p className="alert alert-error">Add a building before placing map markers.</p>}
+            <div className="marker-list"><h2>Markers</h2>{markers.error && <ErrorState error={markers.error} />}{markers.data?.map((marker) => <div className="list-row" key={marker.id}><span>{marker.label} · {Math.round(marker.x * 100)}%, {Math.round(marker.y * 100)}%</span><Button variant="danger" onClick={() => removeMarker.mutate(marker.id)}>Remove</Button></div>)}</div>
+            <div className="marker-list">
+              <h2>Walking route nodes</h2>
+              {routeNodes.data?.map((node) => <div className="list-row" key={node.id}><span>{node.label ?? node.node_type} · {node.node_type}</span></div>)}
+              {!routeNodes.data?.length && <p className="muted">No route nodes have been placed on this map yet.</p>}
+            </div>
+            <section className="marker-list">
+              <h2>Connect route nodes</h2>
+              <div className="route-form">
+                <FormField label="From"><select onChange={(event) => setFromNodeId(event.target.value)} value={fromNodeId}><option value="">Choose node</option>{routeNodes.data?.map((node) => <option key={node.id} value={node.id}>{node.label ?? node.node_type}</option>)}</select></FormField>
+                <FormField label="To"><select onChange={(event) => setToNodeId(event.target.value)} value={toNodeId}><option value="">Choose node</option>{routeNodes.data?.map((node) => <option key={node.id} value={node.id}>{node.label ?? node.node_type}</option>)}</select></FormField>
+                <FormField label="Distance (metres)"><input min="0.1" onChange={(event) => setDistance(event.target.value)} step="0.1" type="number" value={distance} /></FormField>
+                <FormField label="Connection type"><select onChange={(event) => setConnectionType(event.target.value as typeof connectionType)} value={connectionType}>{["walkway", "stairs", "elevator", "ramp", "door", "other"].map((item) => <option key={item} value={item}>{item}</option>)}</select></FormField>
+              </div>
+              <label className="checkbox-field"><input checked={accessible} onChange={(event) => setAccessible(event.target.checked)} type="checkbox" /> Accessible path</label>
+              <label className="checkbox-field"><input checked={bidirectional} onChange={(event) => setBidirectional(event.target.checked)} type="checkbox" /> Bidirectional path</label>
+              <Button disabled={!fromNodeId || !toNodeId || addRouteEdge.isPending} onClick={() => addRouteEdge.mutate()}>Add connection</Button>
+              {currentEdges.map((edge) => {
+                const from = routeNodes.data?.find((node) => node.id === edge.from_node_id);
+                const to = routeNodes.data?.find((node) => node.id === edge.to_node_id);
+                return <div className="list-row" key={edge.id}><span>{from?.label ?? from?.node_type} → {to?.label ?? to?.node_type} · {edge.distance_m} m {edge.is_accessible ? "· Accessible" : ""}</span><Button disabled={removeRouteEdge.isPending} variant="danger" onClick={() => removeRouteEdge.mutate(edge.id)}>Remove</Button></div>;
+              })}
+            </section>
+          </>
+        ) : <EmptyState title="No campus map yet" description="Upload a map image to create the first draft." />}
+      </Card>
+    </>
+  );
+}
+
+function readImageDimensions(file: File): Promise<{ width: number; height: number }> {
+  return createImageBitmap(file).then((bitmap) => {
+    const result = { width: bitmap.width, height: bitmap.height };
+    bitmap.close();
+    return result;
+  });
+}
+
+export function QrManagementPage() {
+  const { campusId = "" } = useParams();
+  const client = useQueryClient();
+  const [label, setLabel] = useState("");
+  const [targetId, setTargetId] = useState("");
+  const [targetType, setTargetType] = useState<"buildings" | "rooms" | "facilities">("buildings");
+  const [errorText, setErrorText] = useState("");
+  const targets = useQuery({
+    queryKey: ["qr-targets", campusId, targetType],
+    queryFn: async () => {
+      const { data, error } = await requireSupabase().from(targetType).select("id,name").eq("campus_id", campusId).order("name");
+      if (error) throw error;
+      return data;
+    },
+  });
+  const codes = useQuery({
+    queryKey: ["qr-codes", campusId],
+    queryFn: async () => {
+      const { data, error } = await requireSupabase().from("qr_codes")
+        .select("id,label,token,is_active,building_id,room_id,facility_id")
+        .eq("campus_id", campusId)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return data;
+    },
+  });
+  const create = useMutation({
+    mutationFn: async () => {
+      if (!label.trim() || !targetId) throw new Error("Enter a label and select a campus location.");
+      const campus = await getCampus(campusId);
+      if (!campus) throw new Error("Campus is unavailable.");
+      const target = targetType === "buildings"
+        ? { building_id: targetId, room_id: null, facility_id: null }
+        : targetType === "rooms"
+          ? { building_id: null, room_id: targetId, facility_id: null }
+          : { building_id: null, room_id: null, facility_id: targetId };
+      const { error } = await requireSupabase().from("qr_codes").insert({
+        ...target, campus_id: campusId, institution_id: campus.institution_id,
+        token: crypto.randomUUID(), label: label.trim(), is_active: true,
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setLabel("");
+      setTargetId("");
+      setErrorText("");
+      void client.invalidateQueries({ queryKey: ["qr-codes", campusId] });
+    },
+    onError: (error) => setErrorText(error instanceof Error ? error.message : "Could not create QR code."),
+  });
+  const remove = useMutation({
+    mutationFn: async (id: string) => {
+      const { error } = await requireSupabase().from("qr_codes").delete().eq("id", id).eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => void client.invalidateQueries({ queryKey: ["qr-codes", campusId] }),
+    onError: (error) => setErrorText(error instanceof Error ? error.message : "Could not delete QR code."),
+  });
+  return (
+    <>
+      <PageTitle title="QR code management" description="Create location links for printed campus signage." />
+      <div className="dashboard-columns">
+        <Card><h2>Create a QR code</h2>{errorText && <ErrorState error={errorText} />}
+          <form className="form-stack" onSubmit={(event) => { event.preventDefault(); create.mutate(); }}>
+            <FormField label="Label"><input onChange={(event) => setLabel(event.target.value)} value={label} required /></FormField>
+            <FormField label="Location type"><select value={targetType} onChange={(event) => { setTargetType(event.target.value as typeof targetType); setTargetId(""); }}><option value="buildings">Building</option><option value="rooms">Room</option><option value="facilities">Facility</option></select></FormField>
+            <FormField label="Location"><select value={targetId} onChange={(event) => setTargetId(event.target.value)} required><option value="">Choose a location</option>{targets.data?.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>
+            <Button disabled={create.isPending || targets.isLoading} type="submit">Generate QR code</Button>
+          </form>
+          {targets.error && <ErrorState error={targets.error} />}
+        </Card>
+        <Card><h2>Generated QR codes</h2>{codes.isLoading && <LoadingState />}{codes.error && <ErrorState error={codes.error} />}{!codes.isLoading && !codes.data?.length && <EmptyState title="No QR codes" description="Generated codes will appear here." />}
+          <div className="qr-grid">{codes.data?.map((code) => {
+            const url = `${window.location.origin}/qr/${code.token}`;
+            return <article className="qr-item" key={code.id}><QRCodeSVG value={url} size={116} title={code.label} /><strong>{code.label}</strong><a href={url}>{url}</a><Button variant="danger" onClick={() => remove.mutate(code.id)}>Delete</Button></article>;
+          })}</div>
+        </Card>
+      </div>
+    </>
+  );
+}
+
+export function ReportsPage() {
+  const { campusId = "" } = useParams();
+  const query = useQuery({
+    queryKey: ["admin-reports", campusId],
+    queryFn: async () => {
+      const client = requireSupabase();
+      const [{ data: facilities, error: facilitiesError }, { data: feedback, error: feedbackError }] = await Promise.all([
+        client.from("facilities").select("category").eq("campus_id", campusId).limit(5000),
+        client.from("feedback").select("status,created_at").eq("campus_id", campusId).limit(5000),
+      ]);
+      if (facilitiesError) throw facilitiesError;
+      if (feedbackError) throw feedbackError;
+      const categories = new Map<string, number>();
+      for (const facility of facilities) categories.set(facility.category, (categories.get(facility.category) ?? 0) + 1);
+      const feedbackByStatus = new Map<string, number>();
+      for (const item of feedback) feedbackByStatus.set(item.status, (feedbackByStatus.get(item.status) ?? 0) + 1);
+      return {
+        categories: [...categories].map(([category, count]) => ({ category, count })),
+        feedback: [...feedbackByStatus].map(([status, count]) => ({ status, count })),
+      };
+    },
+  });
+  return (
+    <>
+      <PageTitle title="Reports and analytics" description="Summary of facility categories and feedback status." />
+      {query.isLoading && <LoadingState />}
+      {query.error && <ErrorState error={query.error} />}
+      {query.data && <div className="dashboard-columns">
+        <Card><h2>Facilities by category</h2><div className="chart-frame"><ResponsiveContainer width="100%" height="100%"><BarChart data={query.data.categories}><CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="category" /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="count" fill="#2563eb" /></BarChart></ResponsiveContainer></div></Card>
+        <Card><h2>Feedback status</h2><div className="chart-frame"><ResponsiveContainer width="100%" height="100%"><BarChart data={query.data.feedback}><CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="status" /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="count" fill="#5283ed" /></BarChart></ResponsiveContainer></div></Card>
+      </div>}
+      <p className="form-note">Reports use live records; the current chart query is limited to 5,000 records and is not a time-series analytics pipeline.</p>
+    </>
+  );
+}
+
+export function CampusSettingsPage() {
+  const { campusId = "" } = useParams();
+  const client = useQueryClient();
+  const campus = useQuery({ queryKey: ["campus", campusId], queryFn: () => getCampus(campusId) });
+  const [message, setMessage] = useState("");
+  const save = useMutation({
+    mutationFn: async (formData: FormData) => {
+      const { error } = await requireSupabase().from("campuses").update({
+        name: String(formData.get("name")).trim(),
+        description: String(formData.get("description")).trim() || null,
+        is_public: formData.get("is_public") === "on",
+      }).eq("id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => { setMessage("Campus settings saved."); void client.invalidateQueries({ queryKey: ["campus", campusId] }); },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not save campus settings."),
+  });
+  if (campus.isLoading) return <LoadingState />;
+  if (campus.error) return <ErrorState error={campus.error} />;
+  if (!campus.data) return <EmptyState title="Campus not found" description="This campus is unavailable." />;
+  return (
+    <>
+      <PageTitle title="Campus settings" description="Maintain the campus identity and public visibility." />
+      <Card className="form-card">{message && <p className="alert alert-success" role="status">{message}</p>}
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void save.mutateAsync(new FormData(event.currentTarget)); }}>
+          <FormField label="Campus name"><input defaultValue={campus.data.name} name="name" required /></FormField>
+          <FormField label="Description"><textarea defaultValue={campus.data.description ?? ""} name="description" rows={4} /></FormField>
+          <label className="checkbox-field"><input defaultChecked={campus.data.is_public} name="is_public" type="checkbox" /> Publish this campus publicly</label>
+          <Button disabled={save.isPending} type="submit">Save campus settings</Button>
+        </form>
+      </Card>
+    </>
+  );
+}
+
+export function AdminSettingsPage() {
+  const { user } = useAuth();
+  return (
+    <>
+      <PageTitle title="Administrator settings" description="Account and workspace preferences." />
+      <Card><h2>Current administrator</h2><p>{user?.email}</p><p className="form-note">Role and campus membership are managed by institution administrators and cannot be changed here.</p></Card>
+    </>
+  );
+}
+
+export function QrLocationPage() {
+  const { token = "" } = useParams();
+  const query = useQuery({
+    queryKey: ["qr-location", token],
+    queryFn: async () => {
+      const { data, error } = await requireSupabase().from("qr_codes")
+        .select("id,label,campus_id,building_id,room_id,facility_id,is_active")
+        .eq("token", token)
+        .eq("is_active", true)
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return null;
+      const client = requireSupabase();
+      if (data.building_id) {
+        const { data: target, error: targetError } = await client.from("buildings").select("id,name,description").eq("id", data.building_id).maybeSingle();
+        if (targetError) throw targetError;
+        return target ? { qr: data, target: { name: target.name, description: target.description } } : null;
+      }
+      if (data.room_id) {
+        const { data: target, error: targetError } = await client.from("rooms").select("id,name,code").eq("id", data.room_id).maybeSingle();
+        if (targetError) throw targetError;
+        return target ? { qr: data, target: { name: target.name, description: target.code } } : null;
+      }
+      if (data.facility_id) {
+        const { data: target, error: targetError } = await client.from("facilities").select("id,name,description").eq("id", data.facility_id).maybeSingle();
+        if (targetError) throw targetError;
+        return target ? { qr: data, target: { name: target.name, description: target.description } } : null;
+      }
+      return null;
+    },
+    enabled: Boolean(token),
+  });
+  if (query.isLoading) return <LoadingState />;
+  if (query.error) return <ErrorState error={query.error} />;
+  if (!query.data) return <EmptyState title="QR location unavailable" description="This QR code is invalid, inactive, or points to a location that is not public." />;
+  return <Card><p className="eyebrow">CAMPUS LOCATION</p><h1>{query.data.target.name}</h1><p>{query.data.target.description}</p><StatusBadge>{query.data.qr.label}</StatusBadge></Card>;
+}

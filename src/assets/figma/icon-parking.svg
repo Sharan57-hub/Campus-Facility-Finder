@@ -1,0 +1,6 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="parking">
+<path id="Vector" d="M5 2.5H15C16.3807 2.5 17.5 3.61929 17.5 5V15C17.5 16.3807 16.3807 17.5 15 17.5H5C3.61929 17.5 2.5 16.3807 2.5 15V5C2.5 3.61929 3.61929 2.5 5 2.5Z" stroke-width="1.41667" stroke-linecap="round" stroke-linejoin="round" stroke="#2563EB"/>
+<path id="Vector_2" d="M8.33333 14.1667V5.83333H10.8333C11.4964 5.83333 12.1323 6.09673 12.6011 6.56557C13.0699 7.03441 13.3333 7.67029 13.3333 8.33333C13.3333 8.99637 13.0699 9.63226 12.6011 10.1011C12.1323 10.5699 11.4964 10.8333 10.8333 10.8333H8.33333" stroke-width="1.41667" stroke-linecap="round" stroke-linejoin="round" stroke="#2563EB"/>
+</g>
+</svg>
