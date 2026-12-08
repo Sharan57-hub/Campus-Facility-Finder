@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { QRCodeSVG } from "qrcode.react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
@@ -993,83 +993,67 @@ function readImageDimensions(file: File): Promise<{ width: number; height: numbe
 }
 
 export function QrManagementPage() {
-  const { campusId = "" } = useParams();
-  const client = useQueryClient();
-  const [label, setLabel] = useState("");
-  const [targetId, setTargetId] = useState("");
-  const [targetType, setTargetType] = useState<"buildings" | "rooms" | "facilities">("buildings");
-  const [errorText, setErrorText] = useState("");
-  const targets = useQuery({
-    queryKey: ["qr-targets", campusId, targetType],
-    queryFn: async () => {
-      const { data, error } = await requireSupabase().from(targetType).select("id,name").eq("campus_id", campusId).order("name");
-      if (error) throw error;
-      return data;
-    },
-  });
-  const codes = useQuery({
-    queryKey: ["qr-codes", campusId],
-    queryFn: async () => {
-      const { data, error } = await requireSupabase().from("qr_codes")
-        .select("id,label,token,is_active,building_id,room_id,facility_id")
-        .eq("campus_id", campusId)
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return data;
-    },
-  });
-  const create = useMutation({
-    mutationFn: async () => {
-      if (!label.trim() || !targetId) throw new Error("Enter a label and select a campus location.");
-      const campus = await getCampus(campusId);
-      if (!campus) throw new Error("Campus is unavailable.");
-      const target = targetType === "buildings"
-        ? { building_id: targetId, room_id: null, facility_id: null }
-        : targetType === "rooms"
-          ? { building_id: null, room_id: targetId, facility_id: null }
-          : { building_id: null, room_id: null, facility_id: targetId };
-      const { error } = await requireSupabase().from("qr_codes").insert({
-        ...target, campus_id: campusId, institution_id: campus.institution_id,
-        token: crypto.randomUUID(), label: label.trim(), is_active: true,
-      });
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      setLabel("");
-      setTargetId("");
-      setErrorText("");
-      void client.invalidateQueries({ queryKey: ["qr-codes", campusId] });
-    },
-    onError: (error) => setErrorText(error instanceof Error ? error.message : "Could not create QR code."),
-  });
-  const remove = useMutation({
-    mutationFn: async (id: string) => {
-      const { error } = await requireSupabase().from("qr_codes").delete().eq("id", id).eq("campus_id", campusId);
-      if (error) throw error;
-    },
-    onSuccess: () => void client.invalidateQueries({ queryKey: ["qr-codes", campusId] }),
-    onError: (error) => setErrorText(error instanceof Error ? error.message : "Could not delete QR code."),
-  });
+  const websiteUrl = typeof window !== "undefined" ? `${window.location.origin}/` : "/";
+  const qrContainerRef = useRef<HTMLDivElement | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  function handleDownloadSvg() {
+    const svg = qrContainerRef.current?.querySelector("svg");
+    if (!svg) return;
+    const serialized = new XMLSerializer().serializeToString(svg);
+    const blob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "reva-campus-facility-finder-qr.svg";
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleCopyUrl() {
+    try {
+      await navigator.clipboard.writeText(websiteUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  }
+
   return (
     <>
-      <PageTitle title="QR code management" description="Create location links for printed campus signage." />
-      <div className="dashboard-columns">
-        <Card><h2>Create a QR code</h2>{errorText && <ErrorState error={errorText} />}
-          <form className="form-stack" onSubmit={(event) => { event.preventDefault(); create.mutate(); }}>
-            <FormField label="Label"><input onChange={(event) => setLabel(event.target.value)} value={label} required /></FormField>
-            <FormField label="Location type"><select value={targetType} onChange={(event) => { setTargetType(event.target.value as typeof targetType); setTargetId(""); }}><option value="buildings">Building</option><option value="rooms">Room</option><option value="facilities">Facility</option></select></FormField>
-            <FormField label="Location"><select value={targetId} onChange={(event) => setTargetId(event.target.value)} required><option value="">Choose a location</option>{targets.data?.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>
-            <Button disabled={create.isPending || targets.isLoading} type="submit">Generate QR code</Button>
-          </form>
-          {targets.error && <ErrorState error={targets.error} />}
-        </Card>
-        <Card><h2>Generated QR codes</h2>{codes.isLoading && <LoadingState />}{codes.error && <ErrorState error={codes.error} />}{!codes.isLoading && !codes.data?.length && <EmptyState title="No QR codes" description="Generated codes will appear here." />}
-          <div className="qr-grid">{codes.data?.map((code) => {
-            const url = `${window.location.origin}/qr/${code.token}`;
-            return <article className="qr-item" key={code.id}><QRCodeSVG value={url} size={116} title={code.label} /><strong>{code.label}</strong><a href={url}>{url}</a><Button variant="danger" onClick={() => remove.mutate(code.id)}>Delete</Button></article>;
-          })}</div>
-        </Card>
-      </div>
+      <PageTitle
+        eyebrow="REVA UNIVERSITY"
+        title="Website QR code"
+        description="Share or print this QR code so students, visitors, and staff can open Campus Facility Finder directly."
+      />
+      <Card className="website-qr-card">
+        <div className="website-qr-box" ref={qrContainerRef}>
+          <QRCodeSVG
+            bgColor="#FFFFFF"
+            fgColor="#242529"
+            includeMargin
+            level="M"
+            size={220}
+            title="REVA University Campus Facility Finder QR code"
+            value={websiteUrl}
+          />
+        </div>
+        <div className="website-qr-meta">
+          <p className="eyebrow">OFFICIAL WEBSITE LINK</p>
+          <h2>REVA University Campus Facility Finder</h2>
+          <p className="muted">Scan with any mobile camera to open the campus finder website.</p>
+          <a className="text-link website-qr-url" href={websiteUrl} rel="noreferrer" target="_blank">
+            {websiteUrl}
+          </a>
+          <div className="admin-choice-actions">
+            <Button onClick={handleDownloadSvg}>Download QR (SVG)</Button>
+            <Button variant="secondary" onClick={() => void handleCopyUrl()}>
+              {copied ? "Copied link" : "Copy website link"}
+            </Button>
+          </div>
+        </div>
+      </Card>
     </>
   );
 }
