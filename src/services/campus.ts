@@ -238,7 +238,18 @@ export async function getCampusMap(campusId: string, floorId?: string) {
   query = floorId ? query.eq("floor_id", floorId) : query.is("floor_id", null);
   const { data, error } = await query.limit(1).maybeSingle();
   if (error) throw error;
-  return data;
+  if (data || floorId) return data;
+
+  const { data: fallback, error: fallbackError } = await requireSupabase()
+    .from("campus_maps")
+    .select("*")
+    .eq("campus_id", campusId)
+    .eq("is_published", true)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (fallbackError) throw fallbackError;
+  return fallback;
 }
 
 export async function listMapMarkers(mapId: string) {

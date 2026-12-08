@@ -666,6 +666,8 @@ export function MapManagementPage() {
   const [bidirectional, setBidirectional] = useState(true);
   const [connectionType, setConnectionType] = useState<"walkway" | "stairs" | "elevator" | "ramp" | "door" | "other">("walkway");
   const [message, setMessage] = useState("");
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [analysisSummary, setAnalysisSummary] = useState<{
     detectedBlocks: number;
     matchedBuildings: number;
@@ -973,6 +975,53 @@ export function MapManagementPage() {
     onSuccess: () => { setMessage("Map published."); refresh(); },
     onError: (error) => setMessage(error instanceof Error ? error.message : "Could not publish map."),
   });
+  const deleteMap = useMutation({
+    mutationFn: async () => {
+      if (!selectedMap) throw new Error("Select a map first.");
+      const client = requireSupabase();
+      const { error: floorUnlinkError } = await client
+        .from("floors")
+        .update({ map_id: null })
+        .eq("map_id", selectedMap.id);
+      if (floorUnlinkError) throw floorUnlinkError;
+
+      const { data: nodesToDelete, error: nodesFetchError } = await client
+        .from("route_nodes")
+        .select("id")
+        .eq("map_id", selectedMap.id);
+      if (nodesFetchError) throw nodesFetchError;
+
+      const nodeIds = (nodesToDelete ?? []).map((item) => item.id);
+      if (nodeIds.length > 0) {
+        const { error: fromEdgesError } = await client.from("route_edges").delete().in("from_node_id", nodeIds);
+        if (fromEdgesError) throw fromEdgesError;
+        const { error: toEdgesError } = await client.from("route_edges").delete().in("to_node_id", nodeIds);
+        if (toEdgesError) throw toEdgesError;
+        const { error: nodesDeleteError } = await client.from("route_nodes").delete().eq("map_id", selectedMap.id);
+        if (nodesDeleteError) throw nodesDeleteError;
+      }
+
+      const { error: markersDeleteError } = await client.from("map_markers").delete().eq("map_id", selectedMap.id);
+      if (markersDeleteError) throw markersDeleteError;
+
+      const { error: mapDeleteError } = await client.from("campus_maps").delete().eq("id", selectedMap.id);
+      if (mapDeleteError) throw mapDeleteError;
+
+      if (selectedMap.image_path) {
+        await client.storage.from("campus-maps").remove([selectedMap.image_path]);
+      }
+    },
+    onSuccess: () => {
+      setDeleteConfirmOpen(false);
+      setDeleteError("");
+      setSelectedMapId("");
+      setAnalysisSummary(null);
+      setMessage("Map deleted.");
+      void queryClient.invalidateQueries({ queryKey: ["campus-map", campusId] });
+      refresh();
+    },
+    onError: (err) => setDeleteError(err instanceof Error ? err.message : "Could not delete map."),
+  });
   const addMarker = useMutation({
     mutationFn: async (point: { x: number; y: number }) => {
       if (!selectedMap || !buildingId || !campus.data) throw new Error("Select a map and building before placing a marker.");
@@ -1196,6 +1245,13 @@ export function MapManagementPage() {
                 Analyze map &amp; build routes
               </Button>
               <Button disabled={!selectedMap?.image_path || publish.isPending} onClick={() => publish.mutate()}>Publish map</Button>
+              <Button
+                disabled={!selectedMap || deleteMap.isPending}
+                onClick={() => { setDeleteError(""); setDeleteConfirmOpen(true); }}
+                variant="danger"
+              >
+                Delete map
+              </Button>
             </div>
             {image.isLoading && <LoadingState label="Loading map preview…" />}
             {image.error && <ErrorState error={image.error} />}
@@ -1223,13 +1279,16 @@ export function MapManagementPage() {
             )}
             {image.data && markers.data && routeNodes.data && (
               <MapCanvas
+                imageHeight={selectedMap?.image_height}
                 imageUrl={image.data}
+                imageWidth={selectedMap?.image_width}
                 markers={displayMarkers}
                 networkEdges={networkEdges}
                 onMapClick={(point) => placementMode === "building" ? addMarker.mutate(point) : addRouteNode.mutate(point)}
                 onMarkerMove={(id, point) => id.startsWith("route:")
                   ? moveRouteNode.mutate({ nodeId: id.slice(6), point })
                   : moveMarker.mutate({ markerId: id, point })}
+                tall
               />
             )}
             {!data.data?.buildings.length && <p className="alert alert-error">Add a building before placing map markers.</p>}
@@ -1259,6 +1318,17 @@ export function MapManagementPage() {
           </>
         ) : <EmptyState title="No campus map yet" description="Upload a map image to create the first draft." />}
       </Card>
+      {deleteConfirmOpen && selectedMap && (
+        <ConfirmDialog
+          busy={deleteMap.isPending}
+          confirmLabel="Delete map"
+          errorText={deleteError}
+          message={`Delete "${selectedMap.name}" along with its saved map markers, walking route nodes, and uploaded map file?`}
+          onCancel={() => { setDeleteConfirmOpen(false); setDeleteError(""); }}
+          onConfirm={() => deleteMap.mutate()}
+          title={`Delete ${selectedMap.name}?`}
+        />
+      )}
     </>
   );
 }

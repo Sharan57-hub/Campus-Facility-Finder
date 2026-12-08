@@ -71,6 +71,7 @@ function clampUnit(value: number): number {
 function classifyGrid(grid: PixelGrid): {
   walkableMask: Uint8Array;
   structureMask: Uint8Array;
+  grassMask: Uint8Array;
   walkableRatio: number;
 } {
   const { width, height, data } = grid;
@@ -78,6 +79,7 @@ function classifyGrid(grid: PixelGrid): {
   const lum = new Float32Array(total);
   const chroma = new Float32Array(total);
   const alpha = new Uint8Array(total);
+  const isGreen = new Uint8Array(total);
 
   let lumSum = 0;
   let opaqueCount = 0;
@@ -93,6 +95,9 @@ function classifyGrid(grid: PixelGrid): {
     lum[i] = l;
     chroma[i] = c;
     alpha[i] = a;
+    if (g > r + 14 && g > b + 12 && l > 75 && l < 235) {
+      isGreen[i] = 1;
+    }
     if (a >= 30) {
       lumSum += l;
       opaqueCount += 1;
@@ -100,10 +105,11 @@ function classifyGrid(grid: PixelGrid): {
   }
 
   const meanLum = opaqueCount > 0 ? lumSum / opaqueCount : 240;
-  const isLightMap = meanLum >= 145;
+  const isLightMap = meanLum >= 140;
 
   const walkableMask = new Uint8Array(total);
   const structureMask = new Uint8Array(total);
+  const grassMask = new Uint8Array(total);
   let walkableCount = 0;
 
   for (let i = 0; i < total; i += 1) {
@@ -114,8 +120,14 @@ function classifyGrid(grid: PixelGrid): {
     }
     const l = lum[i];
     const c = chroma[i];
+    if (isGreen[i]) {
+      // Treat lawns/trees as secondary traversable area so paths stay on roads/walkways
+      walkableMask[i] = 1;
+      grassMask[i] = 1;
+      continue;
+    }
     if (isLightMap) {
-      const isStructure = (c > 32 && l < 236) || l < 172;
+      const isStructure = (c > 30 && l < 236) || l < 170;
       if (isStructure) {
         structureMask[i] = 1;
       } else {
@@ -136,6 +148,7 @@ function classifyGrid(grid: PixelGrid): {
   return {
     walkableMask,
     structureMask,
+    grassMask,
     walkableRatio: total > 0 ? walkableCount / total : 0,
   };
 }
@@ -315,12 +328,21 @@ function detectMainEntrance(
   };
 }
 
-function buildClearancePenalty(walkableMask: Uint8Array, width: number, height: number): Float32Array {
+function buildClearancePenalty(
+  walkableMask: Uint8Array,
+  width: number,
+  height: number,
+  grassMask?: Uint8Array,
+): Float32Array {
   const total = width * height;
   const clearance = new Float32Array(total);
   for (let i = 0; i < total; i += 1) {
     if (walkableMask[i] !== 1) {
-      clearance[i] = 14;
+      clearance[i] = 18;
+      continue;
+    }
+    if (grassMask?.[i] === 1) {
+      clearance[i] = 4.5;
       continue;
     }
     const gx = i % width;
@@ -338,7 +360,7 @@ function buildClearancePenalty(walkableMask: Uint8Array, width: number, height: 
         }
       }
     }
-    clearance[i] = touchesWall ? 1.45 : 1.0;
+    clearance[i] = touchesWall ? 1.55 : 1.0;
   }
   return clearance;
 }
@@ -478,7 +500,7 @@ export function findWalkableGridPath(
   rawPoints[0] = { x: clampUnit(from.x), y: clampUnit(from.y) };
   rawPoints[rawPoints.length - 1] = { x: clampUnit(to.x), y: clampUnit(to.y) };
 
-  return simplifyPolyline(rawPoints, 0.032);
+  return simplifyPolyline(rawPoints, 0.018);
 }
 
 function perpendicularDistance(
@@ -542,10 +564,10 @@ export function analyzeMapImageData(
 ): MapAnalysisResult {
   const { width, height } = grid;
   const scaleMeters = options.campusScaleMeters ?? DEFAULT_CAMPUS_WIDTH_METERS;
-  const { walkableMask, structureMask, walkableRatio } = classifyGrid(grid);
+  const { walkableMask, structureMask, grassMask, walkableRatio } = classifyGrid(grid);
   const detectedBlocks = detectBlockComponents(structureMask, walkableMask, width, height);
   const entrance = detectMainEntrance(walkableMask, width, height);
-  const clearance = buildClearancePenalty(walkableMask, width, height);
+  const clearance = buildClearancePenalty(walkableMask, width, height, grassMask);
 
   const existingByBuildingId = new Map<string, ExistingMapMarker>();
   for (const marker of options.existingMarkers ?? []) {
@@ -715,20 +737,19 @@ export function analyzeMapImageData(
     connectViaWalkablePath(nodes[0], blockNode);
   }
 
-  // Also connect each block to its nearest neighbor block so inter-block routes stay short
+  // Connect each block to its 2 nearest neighbor blocks so inter-block routes follow campus paths
   for (let i = 0; i < blockNodes.length; i += 1) {
-    let nearestIdx = -1;
-    let nearestDist = Number.POSITIVE_INFINITY;
-    for (let j = 0; j < blockNodes.length; j += 1) {
-      if (i === j) continue;
-      const dist = Math.hypot(blockNodes[i].x - blockNodes[j].x, blockNodes[i].y - blockNodes[j].y);
-      if (dist < nearestDist) {
-        nearestDist = dist;
-        nearestIdx = j;
-      }
-    }
-    if (nearestIdx >= 0) {
-      connectViaWalkablePath(blockNodes[i], blockNodes[nearestIdx]);
+    const neighbors = blockNodes
+      .map((candidate, idx) => ({
+        idx,
+        dist: Math.hypot(blockNodes[i].x - candidate.x, blockNodes[i].y - candidate.y),
+      }))
+      .filter((item) => item.idx !== i)
+      .sort((a, b) => a.dist - b.dist)
+      .slice(0, 2);
+
+    for (const neighbor of neighbors) {
+      connectViaWalkablePath(blockNodes[i], blockNodes[neighbor.idx]);
     }
   }
 
@@ -749,7 +770,7 @@ function sampleSourceToGrid(
   source: CanvasImageSource,
   srcWidth: number,
   srcHeight: number,
-  maxDim = 160,
+  maxDim = 220,
 ): { grid: PixelGrid; width: number; height: number } {
   const safeW = Math.max(1, srcWidth);
   const safeH = Math.max(1, srcHeight);
@@ -780,7 +801,7 @@ function sampleSourceToGrid(
 
 export async function loadPixelGridFromBlob(
   blob: Blob,
-  maxDim = 160,
+  maxDim = 220,
 ): Promise<{ grid: PixelGrid; width: number; height: number }> {
   if (typeof createImageBitmap === "function") {
     const bitmap = await createImageBitmap(blob);
@@ -807,7 +828,7 @@ export async function loadPixelGridFromBlob(
 
 export async function loadPixelGridFromUrl(
   imageUrl: string,
-  maxDim = 160,
+  maxDim = 220,
 ): Promise<{ grid: PixelGrid; width: number; height: number }> {
   try {
     const response = await fetch(imageUrl);

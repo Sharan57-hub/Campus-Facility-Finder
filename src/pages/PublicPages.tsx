@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/auth/AuthProvider";
 import { Button, Card, EmptyState, ErrorState, FormField, LoadingState, PageTitle } from "@/components/ui";
 import { useSelectedEntryRole } from "@/lib/roleSelection";
@@ -566,6 +566,11 @@ export function MapEntryPage() {
   const suffix = new URLSearchParams();
   if (search) suffix.set("q", search);
   if (category) suffix.set("category", category);
+  if (campuses?.length === 1) {
+    const campus = campuses[0];
+    const target = suffix.size ? `/campus/${campus.id}/facilities?${suffix.toString()}` : `/campus/${campus.id}/map`;
+    return <Navigate replace to={target} />;
+  }
   return (
     <PublicLayout>
       <section className="page-section">
