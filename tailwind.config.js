@@ -4,13 +4,14 @@ export default {
   theme: {
     extend: {
       colors: {
-        ink: "#172554",
-        "ink-soft": "#17213c",
-        brand: "#2563eb",
-        muted: "#53627b",
-        line: "#e3e9f2",
-        canvas: "#f8fafc",
-        "map-green": "#eef4ea",
+        ink: "#242529",
+        "ink-soft": "#191A1E",
+        brand: "#E87922",
+        "brand-hover": "#D96B16",
+        muted: "#6B7280",
+        line: "#E5E7EB",
+        canvas: "#F5F5F6",
+        "map-green": "#EEF4EA",
       },
       fontFamily: {
         sans: ["Inter", "ui-sans-serif", "system-ui", "sans-serif"],
@@ -20,7 +21,7 @@ export default {
         card: "14px",
       },
       boxShadow: {
-        panel: "0 1px 3px rgb(23 37 84 / 0.06)",
+        panel: "0 1px 3px rgb(25 26 30 / 0.06)",
       },
     },
   },

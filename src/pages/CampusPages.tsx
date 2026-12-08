@@ -1,10 +1,10 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { Heart, MapPin, Search } from "lucide-react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Building2, DoorOpen, Heart, Layers, MapPin, Search } from "lucide-react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/auth/AuthProvider";
 import { Button, Card, EmptyState, ErrorState, FormField, LoadingState, PageTitle, StatusBadge } from "@/components/ui";
 import { MapCanvas } from "@/components/MapCanvas";
@@ -15,8 +15,10 @@ import {
   getCampus,
   getCampusMap,
   getMapImageUrl,
+  listCampusBuildings,
   listMapMarkers,
   searchFacilities,
+  searchRooms,
 } from "@/services/campus";
 import type { RouteEdge } from "@/types/database";
 
@@ -66,7 +68,7 @@ export function CampusDashboardPage({ mode = "student" }: { mode?: "student" | "
     <>
       <PageTitle title={`Good morning`} description={`Find your next class, explore ${campusQuery.data.name}, or pick up where you left off.`} />
       <Card className="finder-panel">
-        <p className="eyebrow">WESTBRIDGE UNIVERSITY</p>
+        <p className="eyebrow">REVA UNIVERSITY</p>
         <h2>Where are you headed?</h2>
         <CampusSearch campusId={campusId} mode={mode} />
       </Card>
@@ -154,53 +156,143 @@ function CampusMapPanel({ campusId, mode }: { campusId: string; mode: "student" 
 
 export function FacilitySearchPage({ visitor = false, mode = "student" }: { visitor?: boolean; mode?: "student" | "faculty" }) {
   const { campusId = "" } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const campusBase = visitor ? `/campus/${campusId}` : `/app/${campusId}/${mode}`;
-  const searchParams = new URLSearchParams(window.location.search);
-  const [query, setQuery] = useState(searchParams.get("q") ?? "");
-  const [category, setCategory] = useState(searchParams.get("category") ?? "All");
+  const urlQuery = searchParams.get("q") ?? "";
+  const urlCategory = searchParams.get("category") ?? "All";
+  const floorId = searchParams.get("floor") ?? "";
+  const [query, setQuery] = useState(urlQuery);
+  const [category, setCategory] = useState(urlCategory);
   const [page, setPage] = useState(0);
+
+  useEffect(() => {
+    setQuery(urlQuery);
+    setCategory(urlCategory);
+    setPage(0);
+  }, [urlQuery, urlCategory, floorId]);
+
   const queryResult = useQuery({
-    queryKey: ["facility-search", campusId, query, category, page],
+    queryKey: ["facility-search", campusId, urlQuery, category, floorId, page],
     queryFn: () => searchFacilities({
       campusId,
-      search: query,
+      search: urlQuery,
       category,
+      floorId: floorId || undefined,
       from: page * 20,
       pageSize: 20,
     }),
     enabled: Boolean(campusId),
   });
+  const roomsQuery = useQuery({
+    queryKey: ["room-search", campusId, urlQuery, floorId, category],
+    queryFn: () => searchRooms({
+      campusId,
+      search: urlQuery,
+      floorId: floorId || undefined,
+    }),
+    enabled: Boolean(campusId) && (Boolean(urlQuery.trim()) || Boolean(floorId) || category === "All" || category === "Academic"),
+  });
   const categories = ["All", "Academic", "Library", "Dining", "Sports", "Health", "Parking"];
+  const hasFilters = Boolean(urlQuery.trim() || category !== "All" || floorId);
+
+  function applySearch(nextQuery: string, nextCategory: string, nextFloor = floorId) {
+    const next = new URLSearchParams();
+    if (nextQuery.trim()) next.set("q", nextQuery.trim());
+    if (nextCategory && nextCategory !== "All") next.set("category", nextCategory);
+    if (nextFloor) next.set("floor", nextFloor);
+    setSearchParams(next);
+    setPage(0);
+  }
+
   return (
     <>
-      <PageTitle title="Search facilities" description="Find a place by name, building, department, or room number." />
+      <PageTitle
+        eyebrow="REVA UNIVERSITY"
+        title="Search facilities & rooms"
+        description="Find a place by facility name, room number, building, floor, or category."
+      />
       <Card>
-        <form className="search-panel" onSubmit={(event) => { event.preventDefault(); setPage(0); }}>
-          <div className="inline-search"><Search size={16} /><input aria-label="Search facilities" placeholder="Search by name, building, department, or room" onChange={(event) => setQuery(event.target.value)} value={query} /><Button type="submit">Search</Button></div>
+        <form className="search-panel" onSubmit={(event) => { event.preventDefault(); applySearch(query, category); }}>
+          <div className="inline-search"><Search size={16} /><input aria-label="Search facilities or room numbers" placeholder="Search by facility name, room number (e.g. E-204), or department" onChange={(event) => setQuery(event.target.value)} value={query} /><Button type="submit">Search</Button></div>
           <div className="filter-row">
             <label className="sr-only" htmlFor="facility-category">Category</label>
-            <select id="facility-category" onChange={(event) => { setCategory(event.target.value); setPage(0); }} value={category}>
+            <select id="facility-category" onChange={(event) => { const nextCat = event.target.value; setCategory(nextCat); applySearch(query, nextCat); }} value={category}>
               {categories.map((item) => <option key={item} value={item}>{item === "All" ? "All categories" : item}</option>)}
             </select>
-            {category !== "All" && <Button variant="secondary" onClick={() => { setCategory("All"); setQuery(""); }}>Clear filters</Button>}
+            {hasFilters && (
+              <Button variant="secondary" onClick={() => { setCategory("All"); setQuery(""); applySearch("", "All", ""); }}>
+                Clear filters
+              </Button>
+            )}
           </div>
         </form>
       </Card>
+      {roomsQuery.data && roomsQuery.data.length > 0 && (
+        <>
+          <div className="section-heading result-heading"><h2>Matching rooms ({roomsQuery.data.length})</h2><span className="muted">Sorted by room number</span></div>
+          <div className="result-grid">
+            {roomsQuery.data.map((room) => (
+              <Card className="facility-card" key={room.id}>
+                <div className="section-heading compact">
+                  <span className="room-badge room-badge-accent"><DoorOpen size={14} /> Room {room.code}</span>
+                  <span className="category-badge">{room.department ?? "Room"}</span>
+                </div>
+                <h3>{room.name}</h3>
+                <div className="meta-chips">
+                  {room.building && (
+                    <span className="meta-chip"><Building2 size={13} /> {room.building.name}{room.building.code ? ` (${room.building.code})` : ""}</span>
+                  )}
+                  {room.floor && (
+                    <span className="meta-chip"><Layers size={13} /> {room.floor.name}</span>
+                  )}
+                </div>
+                <div className="card-actions">
+                  <Button to={`${campusBase}/buildings/${room.building_id}`} variant="secondary">Building & floors</Button>
+                  <Button to={`${campusBase}/directions?destination=${room.building_id}`}>Get directions</Button>
+                </div>
+              </Card>
+            ))}
+          </div>
+        </>
+      )}
       {queryResult.isLoading && <LoadingState label="Searching campus facilities…" />}
       {queryResult.error && <ErrorState error={queryResult.error} />}
       {queryResult.data && (
         <>
           <div className="section-heading result-heading"><h2>{queryResult.data.count} facilities found</h2><span className="muted">Sorted by name</span></div>
           {!queryResult.data.items.length ? (
-            <EmptyState title="No facilities found" description="Try another search term or clear your filters." />
+            <EmptyState
+              title="No facilities found"
+              description={
+                hasFilters
+                  ? "Try another search term or clear your filters."
+                  : "No public facilities are published for this campus yet. Run migration 202612080007_seed_reva_campus_data.sql or add facilities from the Admin workspace."
+              }
+            />
           ) : (
             <div className="result-grid">
               {queryResult.data.items.map((facility) => (
                 <Card className="facility-card" key={facility.id}>
-                  <div className="section-heading compact"><span className="icon-tile"><MapPin size={16} /></span><StatusBadge>{facility.availability}</StatusBadge></div>
-                  <p className="eyebrow">{facility.category}</p>
+                  <div className="section-heading compact">
+                    <span className="category-badge">{facility.category}</span>
+                    <StatusBadge>{facility.availability}</StatusBadge>
+                  </div>
+                  {facility.room && (
+                    <span className="room-badge"><DoorOpen size={14} /> Room {facility.room.code}</span>
+                  )}
                   <h3>{facility.name}</h3>
                   <p className="muted">{facility.description ?? "Campus facility"}</p>
+                  <div className="meta-chips">
+                    {facility.building && (
+                      <span className="meta-chip"><Building2 size={13} /> {facility.building.name}{facility.building.code ? ` (${facility.building.code})` : ""}</span>
+                    )}
+                    {facility.floor && (
+                      <span className="meta-chip"><Layers size={13} /> {facility.floor.name}</span>
+                    )}
+                    {facility.room && (
+                      <span className="meta-chip"><DoorOpen size={13} /> {facility.room.name}</span>
+                    )}
+                  </div>
                   <div className="card-actions">
                     {facility.building_id
                       ? <Button to={`${campusBase}/buildings/${facility.building_id}`} variant="secondary">Building details</Button>
@@ -220,6 +312,52 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
             </div>
           )}
         </>
+      )}
+    </>
+  );
+}
+
+export function BuildingsDirectoryPage({ mode = "student" }: { mode?: "student" | "faculty" }) {
+  const { campusId = "" } = useParams();
+  const campusBase = `/app/${campusId}/${mode}`;
+  const query = useQuery({
+    queryKey: ["campus-buildings", campusId],
+    queryFn: () => listCampusBuildings(campusId),
+    enabled: Boolean(campusId),
+  });
+  return (
+    <>
+      <PageTitle
+        eyebrow="REVA UNIVERSITY"
+        title="Buildings & floors"
+        description="Browse campus buildings to view floor directories and room numbers."
+      />
+      {query.isLoading && <LoadingState label="Loading campus buildings…" />}
+      {query.error && <ErrorState error={query.error} />}
+      {!query.isLoading && !query.error && !query.data?.length && (
+        <EmptyState title="No buildings published" description="A campus administrator has not published buildings for this campus yet." />
+      )}
+      {!!query.data?.length && (
+        <div className="result-grid">
+          {query.data.map((building) => (
+            <Card className="facility-card" key={building.id}>
+              <div className="section-heading compact">
+                <span className="icon-tile"><Building2 size={17} /></span>
+                {building.code && <span className="room-badge">{building.code}</span>}
+              </div>
+              <h3>{building.name}</h3>
+              <p className="muted">{building.description ?? building.address ?? "Campus building"}</p>
+              <div className="meta-chips">
+                <span className="meta-chip"><Layers size={13} /> {building.floorCount} floors</span>
+                <span className="meta-chip"><DoorOpen size={13} /> {building.roomCount} rooms</span>
+              </div>
+              <div className="card-actions">
+                <Button to={`${campusBase}/buildings/${building.id}`}>Floors & rooms</Button>
+                <Button to={`${campusBase}/directions?destination=${building.id}`} variant="secondary">Get directions</Button>
+              </div>
+            </Card>
+          ))}
+        </div>
       )}
     </>
   );
@@ -265,13 +403,47 @@ export function BuildingDetailsPage({ visitor = false, mode = "student" }: { vis
   if (query.isLoading) return <LoadingState label="Loading building details…" />;
   if (query.error) return <ErrorState error={query.error} />;
   if (!query.data?.building) return <EmptyState title="Building not found" description="This building is unavailable or not public." />;
-  const { building, floors } = query.data;
+  const { building, floors, rooms } = query.data;
+  const roomsByFloor = new Map<string, typeof rooms>();
+  for (const room of rooms) {
+    const list = roomsByFloor.get(room.floor_id) ?? [];
+    list.push(room);
+    roomsByFloor.set(room.floor_id, list);
+  }
   return (
     <>
-      <PageTitle eyebrow={building.code ?? "BUILDING"} title={building.name} description={building.description ?? "Building details and floor directory."} actions={<Button to={`${campusBase}/directions?destination=${building.id}`}>Get directions</Button>} />
+      <PageTitle eyebrow={building.code ?? "BUILDING"} title={building.name} description={building.description ?? "Building details, floors, and room directory."} actions={<Button to={`${campusBase}/directions?destination=${building.id}`}>Get directions</Button>} />
       <div className="dashboard-columns">
-        <Card><p className="eyebrow">BUILDING OVERVIEW</p><h2>{building.name}</h2><p>{building.address ?? "Campus location"}</p><Button to={`${campusBase}/map`} variant="secondary">View on map</Button></Card>
-        <Card><h2>Floor directory</h2>{floors.length ? floors.map((floor) => <div className="list-row" key={floor.id}><strong>{floor.name}</strong><span>Level {floor.level}</span><Link to={`${campusBase}/facilities?floor=${floor.id}`}>Browse facilities</Link></div>) : <p className="muted">No public floors are listed for this building.</p>}</Card>
+        <Card><p className="eyebrow">BUILDING OVERVIEW</p><h2>{building.name}</h2><p>{building.address ?? "Reva University campus location"}</p><Button to={`${campusBase}/map`} variant="secondary">View on map</Button></Card>
+        <Card>
+          <h2>Floors & rooms</h2>
+          {floors.length ? floors.map((floor) => {
+            const floorRooms = roomsByFloor.get(floor.id) ?? [];
+            return (
+              <div className="floor-section" key={floor.id}>
+                <div className="floor-header">
+                  <div>
+                    <strong>{floor.name}</strong>
+                  </div>
+                  <Link className="text-link" to={`${campusBase}/facilities?floor=${floor.id}`}>Browse facilities</Link>
+                </div>
+                {floorRooms.length ? (
+                  <div className="room-chip-grid">
+                    {floorRooms.map((room) => (
+                      <div className="room-chip-card" key={room.id}>
+                        <span className="room-badge">{room.code}</span>
+                        <strong>{room.name}</strong>
+                        {room.department && <small>{room.department}</small>}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted">No public rooms listed on this floor.</p>
+                )}
+              </div>
+            );
+          }) : <p className="muted">No public floors are listed for this building.</p>}
+        </Card>
       </div>
       {visitor && <p className="form-note">Visitor view shows only information published for public access.</p>}
     </>
@@ -324,7 +496,7 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
   if (!data?.imageUrl) return <EmptyState title="Campus map unavailable" description="A campus administrator must upload and publish a map before it can be viewed." />;
   return (
     <>
-      <PageTitle eyebrow="WESTBRIDGE UNIVERSITY" title={editor ? "Map management" : "Explore campus"} description={editor ? "Select the published map and manage location markers." : "Find buildings, facilities, and walking routes across campus."} />
+      <PageTitle eyebrow="REVA UNIVERSITY" title={editor ? "Map management" : "Explore campus"} description={editor ? "Select the published map and manage location markers." : "Find buildings, facilities, and walking routes across campus."} />
       <Card>
         <div className="map-toolbar">
           <p className="muted">{data.map.name}</p>

@@ -16,8 +16,11 @@ type AdminRecord = {
   detail: string;
   status: string;
   code?: string;
+  description?: string;
   buildingId?: string;
+  buildingName?: string;
   floorId?: string;
+  floorName?: string;
   category?: string;
   role?: "student" | "faculty" | "campus_admin";
   userId?: string;
@@ -29,10 +32,11 @@ type AdminValues = {
   category: string;
   buildingId: string;
   floorId: string;
-  level: string;
   userId: string;
   role: "student" | "faculty" | "campus_admin";
 };
+
+const facilityCategories = ["Academic", "Library", "Dining", "Sports", "Health", "Parking"];
 
 const resourceTitles: Record<AdminResource, string> = {
   buildings: "Buildings",
@@ -42,16 +46,33 @@ const resourceTitles: Record<AdminResource, string> = {
   users: "User management",
 };
 
+const singularLabels: Record<AdminResource, string> = {
+  buildings: "building",
+  floors: "floor",
+  facilities: "facility",
+  rooms: "room",
+  users: "member",
+};
+
+function extractErrorMessage(error: unknown, fallback: string) {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === "object" && error !== null && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
+  }
+  return fallback;
+}
+
 async function loadAdminRecords(resource: AdminResource, campusId: string): Promise<AdminRecord[]> {
   const client = requireSupabase();
   switch (resource) {
     case "buildings": {
-      const { data, error } = await client.from("buildings").select("id,name,code,address").eq("campus_id", campusId).order("name");
+      const { data, error } = await client.from("buildings").select("id,name,code,address,description").eq("campus_id", campusId).order("name");
       if (error) throw error;
-      return data.map((item) => ({ id: item.id, name: item.name, detail: item.code ?? item.address ?? "", code: item.code ?? "", status: "Active" }));
+      return data.map((item) => ({ id: item.id, name: item.name, detail: item.code ?? item.address ?? "", code: item.code ?? "", description: item.description ?? "", status: "Active" }));
     }
     case "floors": {
-      const { data, error } = await client.from("floors").select("id,name,level,building_id").eq("campus_id", campusId).order("level");
+      const { data, error } = await client.from("floors").select("id,name,building_id").eq("campus_id", campusId).order("level");
       if (error) throw error;
       const buildingIds = [...new Set(data.map((item) => item.building_id))];
       const buildings = buildingIds.length
@@ -59,25 +80,69 @@ async function loadAdminRecords(resource: AdminResource, campusId: string): Prom
         : { data: [], error: null };
       if (buildings.error) throw buildings.error;
       const names = new Map((buildings.data ?? []).map((item) => [item.id, item.name]));
-      return data.map((item) => ({ id: item.id, name: item.name, detail: `${names.get(item.building_id) ?? "Building"} · Level ${item.level}`, buildingId: item.building_id, status: "Active" }));
+      return data.map((item) => ({ id: item.id, name: item.name, detail: names.get(item.building_id) ?? "Building", buildingId: item.building_id, status: "Active" }));
     }
     case "facilities": {
-      const { data, error } = await client.from("facilities").select("id,name,category,availability").eq("campus_id", campusId).order("name");
+      const { data, error } = await client.from("facilities").select("id,name,category,availability,description,building_id,floor_id").eq("campus_id", campusId).order("name");
       if (error) throw error;
-      return data.map((item) => ({ id: item.id, name: item.name, detail: item.category, category: item.category, status: item.availability }));
+      return data.map((item) => ({
+        id: item.id,
+        name: item.name,
+        detail: item.category,
+        category: item.category,
+        description: item.description ?? "",
+        buildingId: item.building_id ?? "",
+        floorId: item.floor_id ?? "",
+        status: item.availability,
+      }));
     }
     case "rooms": {
-      const { data, error } = await client.from("rooms").select("id,name,code,floor_id").eq("campus_id", campusId).order("name");
+      const { data, error } = await client.from("rooms").select("id,name,code,building_id,floor_id").eq("campus_id", campusId).order("code");
       if (error) throw error;
+      const buildingIds = [...new Set(data.map((item) => item.building_id))];
       const floorIds = [...new Set(data.map((item) => item.floor_id))];
-      const floors = floorIds.length
-        ? await client.from("floors").select("id,name,level").in("id", floorIds)
-        : { data: [], error: null };
+      const [buildings, floors] = await Promise.all([
+        buildingIds.length
+          ? client.from("buildings").select("id,name").in("id", buildingIds)
+          : Promise.resolve({ data: [], error: null }),
+        floorIds.length
+          ? client.from("floors").select("id,name").in("id", floorIds)
+          : Promise.resolve({ data: [], error: null }),
+      ]);
+      if (buildings.error) throw buildings.error;
       if (floors.error) throw floors.error;
-      const names = new Map((floors.data ?? []).map((item) => [item.id, `${item.name} · Level ${item.level}`]));
-      return data.map((item) => ({ id: item.id, name: item.name, detail: `${item.code} · ${names.get(item.floor_id) ?? "Floor"}`, code: item.code, floorId: item.floor_id, status: "Listed" }));
+      const buildingNames = new Map((buildings.data ?? []).map((item) => [item.id, item.name]));
+      const floorNames = new Map((floors.data ?? []).map((item) => [item.id, item.name]));
+      return data.map((item) => {
+        const buildingName = buildingNames.get(item.building_id) ?? "Building";
+        const floorName = floorNames.get(item.floor_id) ?? "Floor";
+        return {
+          id: item.id,
+          name: item.name,
+          detail: `${item.code} · ${buildingName} · ${floorName}`,
+          code: item.code,
+          buildingId: item.building_id,
+          buildingName,
+          floorId: item.floor_id,
+          floorName,
+          status: "Listed",
+        };
+      });
     }
     case "users": {
+      const { data: memberRows, error: rpcError } = await client.rpc("list_campus_members_with_profiles", {
+        target_campus_id: campusId,
+      });
+      if (!rpcError && Array.isArray(memberRows)) {
+        return memberRows.map((item) => ({
+          id: item.id,
+          name: item.display_name || item.email || item.user_id,
+          detail: item.email ? `${item.role} · ${item.email}` : item.role,
+          role: item.role,
+          userId: item.user_id,
+          status: item.status,
+        }));
+      }
       const { data, error } = await client.from("institution_members")
         .select("id,user_id,role,status,campus_id")
         .eq("campus_id", campusId)
@@ -88,8 +153,8 @@ async function loadAdminRecords(resource: AdminResource, campusId: string): Prom
         ? await client.from("profiles").select("id,display_name").in("id", userIds)
         : { data: [], error: null };
       if (profiles.error) throw profiles.error;
-      const names = new Map((profiles.data ?? []).map((item) => [item.id, item.display_name]));
-      return data.map((item) => ({ id: item.id, name: names.get(item.user_id) ?? item.user_id, detail: item.role, role: item.role, userId: item.user_id, status: item.status }));
+      const names = new Map((profiles.data ?? []).map((item) => [item.id, item.display_name.trim()]));
+      return data.map((item) => ({ id: item.id, name: names.get(item.user_id) || item.user_id, detail: item.role, role: item.role, userId: item.user_id, status: item.status }));
     }
   }
 }
@@ -125,57 +190,208 @@ async function saveAdminRecord(resource: AdminResource, campusId: string, values
     return;
   }
   if (resource === "floors") {
-    const fields = { name: values.name, level: Number(values.level), building_id: values.buildingId };
-    const result = recordId
-      ? await client.from("floors").update(fields).eq("id", recordId).eq("campus_id", campusId)
-      : await client.from("floors").insert({ ...fields, institution_id: campus.institution_id, campus_id: campusId, map_id: null });
-    if (result.error) throw result.error;
+    if (recordId) {
+      const { error } = await client
+        .from("floors")
+        .update({ name: values.name, building_id: values.buildingId })
+        .eq("id", recordId)
+        .eq("campus_id", campusId);
+      if (error) throw error;
+      return;
+    }
+    const { data: existingFloors, error: existingError } = await client
+      .from("floors")
+      .select("level")
+      .eq("building_id", values.buildingId)
+      .order("level", { ascending: false })
+      .limit(1);
+    if (existingError) throw existingError;
+    const nextLevel = (existingFloors?.[0]?.level ?? -1) + 1;
+    const { error } = await client.from("floors").insert({
+      name: values.name,
+      level: nextLevel,
+      building_id: values.buildingId,
+      institution_id: campus.institution_id,
+      campus_id: campusId,
+      map_id: null,
+    });
+    if (error) throw error;
     return;
   }
   if (resource === "facilities") {
-    const fields = { name: values.name, category: values.category, description: values.description || null };
+    const fields = {
+      name: values.name,
+      category: values.category,
+      description: values.description || null,
+      building_id: values.buildingId || null,
+      floor_id: values.floorId || null,
+    };
     const result = recordId
       ? await client.from("facilities").update(fields).eq("id", recordId).eq("campus_id", campusId)
       : await client.from("facilities").insert({
           ...fields, institution_id: campus.institution_id, campus_id: campusId,
-          building_id: values.buildingId || null, floor_id: values.floorId || null,
           room_id: null, availability: "open", opening_hours: null, is_public: true,
         });
     if (result.error) throw result.error;
     return;
   }
-  const fields = { name: values.name, code: values.code, floor_id: values.floorId };
+  const fields = { name: values.name, code: values.code, building_id: values.buildingId, floor_id: values.floorId };
   const result = recordId
     ? await client.from("rooms").update(fields).eq("id", recordId).eq("campus_id", campusId)
     : await client.from("rooms").insert({
         ...fields, institution_id: campus.institution_id, campus_id: campusId,
-        building_id: values.buildingId, department: null, is_public: true,
+        department: null, is_public: true,
       });
   if (result.error) throw result.error;
 }
 
 async function deleteAdminRecord(resource: AdminResource, campusId: string, recordId: string) {
   const client = requireSupabase();
-  const table = resource === "users" ? "institution_members" : resource;
-  let result: { error: { message: string } | null };
-  switch (table) {
-    case "buildings":
-      result = await client.from("buildings").delete().eq("id", recordId).eq("campus_id", campusId);
-      break;
-    case "floors":
-      result = await client.from("floors").delete().eq("id", recordId).eq("campus_id", campusId);
-      break;
-    case "facilities":
-      result = await client.from("facilities").delete().eq("id", recordId).eq("campus_id", campusId);
-      break;
-    case "rooms":
-      result = await client.from("rooms").delete().eq("id", recordId).eq("campus_id", campusId);
-      break;
-    case "institution_members":
-      result = await client.from("institution_members").delete().eq("id", recordId).eq("campus_id", campusId);
-      break;
+  if (resource === "users") {
+    const { error } = await client.from("institution_members").delete().eq("id", recordId).eq("campus_id", campusId);
+    if (error) throw error;
+    return;
   }
-  const { error } = result;
+
+  const { error: rpcError } = await client.rpc("delete_campus_resource", {
+    target_campus_id: campusId,
+    resource_type: resource,
+    target_id: recordId,
+  });
+
+  if (!rpcError) return;
+
+  const missingRpc =
+    rpcError.code === "PGRST202" ||
+    rpcError.message.includes("delete_campus_resource") ||
+    rpcError.message.includes("Could not find the function");
+
+  if (!missingRpc) {
+    throw rpcError;
+  }
+
+  // Fallback client-side cascading cleanup when migration 0009 has not been applied yet.
+  if (resource === "buildings") {
+    const [{ data: floors }, { data: rooms }, { data: facilities }] = await Promise.all([
+      client.from("floors").select("id").eq("campus_id", campusId).eq("building_id", recordId),
+      client.from("rooms").select("id").eq("campus_id", campusId).eq("building_id", recordId),
+      client.from("facilities").select("id").eq("campus_id", campusId).eq("building_id", recordId),
+    ]);
+    const floorIds = (floors ?? []).map((item) => item.id);
+    const roomIds = (rooms ?? []).map((item) => item.id);
+    const facilityIds = (facilities ?? []).map((item) => item.id);
+
+    if (floorIds.length) {
+      const { error: unlinkFloorError } = await client.from("floors").update({ map_id: null }).in("id", floorIds);
+      if (unlinkFloorError) throw unlinkFloorError;
+    }
+
+    const { data: maps } = floorIds.length
+      ? await client.from("campus_maps").select("id").eq("campus_id", campusId).in("floor_id", floorIds)
+      : { data: [] };
+    const mapIds = (maps ?? []).map((item) => item.id);
+
+    const nodeQueries = [
+      client.from("route_nodes").select("id").eq("campus_id", campusId).eq("building_id", recordId),
+      floorIds.length ? client.from("route_nodes").select("id").eq("campus_id", campusId).in("floor_id", floorIds) : null,
+      mapIds.length ? client.from("route_nodes").select("id").eq("campus_id", campusId).in("map_id", mapIds) : null,
+    ].filter((item): item is NonNullable<typeof item> => item !== null);
+    const nodeResults = await Promise.all(nodeQueries);
+    const nodeIds = [...new Set(nodeResults.flatMap((res) => (res.data ?? []).map((n) => n.id)))];
+
+    if (nodeIds.length) {
+      await client.from("route_edges").delete().eq("campus_id", campusId).in("from_node_id", nodeIds);
+      await client.from("route_edges").delete().eq("campus_id", campusId).in("to_node_id", nodeIds);
+      await client.from("route_nodes").delete().eq("campus_id", campusId).in("id", nodeIds);
+    }
+
+    await client.from("map_markers").delete().eq("campus_id", campusId).eq("building_id", recordId);
+    if (floorIds.length) await client.from("map_markers").delete().eq("campus_id", campusId).in("floor_id", floorIds);
+    if (roomIds.length) await client.from("map_markers").delete().eq("campus_id", campusId).in("room_id", roomIds);
+    if (facilityIds.length) await client.from("map_markers").delete().eq("campus_id", campusId).in("facility_id", facilityIds);
+    if (mapIds.length) await client.from("map_markers").delete().eq("campus_id", campusId).in("map_id", mapIds);
+
+    await client.from("qr_codes").delete().eq("campus_id", campusId).eq("building_id", recordId);
+    if (roomIds.length) await client.from("qr_codes").delete().eq("campus_id", campusId).in("room_id", roomIds);
+    if (facilityIds.length) await client.from("qr_codes").delete().eq("campus_id", campusId).in("facility_id", facilityIds);
+
+    if (facilityIds.length) {
+      const { error: facErr } = await client.from("facilities").delete().eq("campus_id", campusId).in("id", facilityIds);
+      if (facErr) throw facErr;
+    }
+    if (roomIds.length) {
+      const { error: roomErr } = await client.from("rooms").delete().eq("campus_id", campusId).in("id", roomIds);
+      if (roomErr) throw roomErr;
+    }
+    if (mapIds.length) {
+      const { error: mapErr } = await client.from("campus_maps").delete().eq("campus_id", campusId).in("id", mapIds);
+      if (mapErr) throw mapErr;
+    }
+    if (floorIds.length) {
+      const { error: floorErr } = await client.from("floors").delete().eq("campus_id", campusId).in("id", floorIds);
+      if (floorErr) throw floorErr;
+    }
+    const { error: bldErr } = await client.from("buildings").delete().eq("id", recordId).eq("campus_id", campusId);
+    if (bldErr) throw bldErr;
+    return;
+  }
+
+  if (resource === "floors") {
+    const [{ data: rooms }, { data: facilities }, { data: maps }] = await Promise.all([
+      client.from("rooms").select("id").eq("campus_id", campusId).eq("floor_id", recordId),
+      client.from("facilities").select("id").eq("campus_id", campusId).eq("floor_id", recordId),
+      client.from("campus_maps").select("id").eq("campus_id", campusId).eq("floor_id", recordId),
+    ]);
+    const roomIds = (rooms ?? []).map((item) => item.id);
+    const facilityIds = (facilities ?? []).map((item) => item.id);
+    const mapIds = (maps ?? []).map((item) => item.id);
+
+    await client.from("floors").update({ map_id: null }).eq("id", recordId).eq("campus_id", campusId);
+    const { data: nodes } = await client.from("route_nodes").select("id").eq("campus_id", campusId).eq("floor_id", recordId);
+    const nodeIds = (nodes ?? []).map((item) => item.id);
+    if (nodeIds.length) {
+      await client.from("route_edges").delete().eq("campus_id", campusId).in("from_node_id", nodeIds);
+      await client.from("route_edges").delete().eq("campus_id", campusId).in("to_node_id", nodeIds);
+      await client.from("route_nodes").delete().eq("campus_id", campusId).in("id", nodeIds);
+    }
+
+    await client.from("map_markers").delete().eq("campus_id", campusId).eq("floor_id", recordId);
+    if (roomIds.length) await client.from("map_markers").delete().eq("campus_id", campusId).in("room_id", roomIds);
+    if (facilityIds.length) await client.from("map_markers").delete().eq("campus_id", campusId).in("facility_id", facilityIds);
+    if (mapIds.length) await client.from("map_markers").delete().eq("campus_id", campusId).in("map_id", mapIds);
+
+    if (roomIds.length) await client.from("qr_codes").delete().eq("campus_id", campusId).in("room_id", roomIds);
+    if (facilityIds.length) await client.from("qr_codes").delete().eq("campus_id", campusId).in("facility_id", facilityIds);
+
+    if (facilityIds.length) {
+      const { error: facErr } = await client.from("facilities").delete().eq("campus_id", campusId).in("id", facilityIds);
+      if (facErr) throw facErr;
+    }
+    if (roomIds.length) {
+      const { error: roomErr } = await client.from("rooms").delete().eq("campus_id", campusId).in("id", roomIds);
+      if (roomErr) throw roomErr;
+    }
+    if (mapIds.length) {
+      const { error: mapErr } = await client.from("campus_maps").delete().eq("campus_id", campusId).in("id", mapIds);
+      if (mapErr) throw mapErr;
+    }
+    const { error: floorErr } = await client.from("floors").delete().eq("id", recordId).eq("campus_id", campusId);
+    if (floorErr) throw floorErr;
+    return;
+  }
+
+  if (resource === "rooms") {
+    await client.from("facilities").update({ room_id: null }).eq("campus_id", campusId).eq("room_id", recordId);
+    await client.from("map_markers").delete().eq("campus_id", campusId).eq("room_id", recordId);
+    await client.from("qr_codes").delete().eq("campus_id", campusId).eq("room_id", recordId);
+    const { error } = await client.from("rooms").delete().eq("id", recordId).eq("campus_id", campusId);
+    if (error) throw error;
+    return;
+  }
+
+  await client.from("map_markers").delete().eq("campus_id", campusId).eq("facility_id", recordId);
+  await client.from("qr_codes").delete().eq("campus_id", campusId).eq("facility_id", recordId);
+  const { error } = await client.from("facilities").delete().eq("id", recordId).eq("campus_id", campusId);
   if (error) throw error;
 }
 
@@ -229,34 +445,43 @@ export function AdminResourcePage({ resource }: { resource: AdminResource }) {
   const [selected, setSelected] = useState<AdminRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AdminRecord | null>(null);
   const [errorText, setErrorText] = useState("");
+  const [deleteError, setDeleteError] = useState("");
   const rows = useQuery({
     queryKey: ["admin-records", resource, campusId],
     queryFn: () => loadAdminRecords(resource, campusId),
     enabled: Boolean(campusId),
   });
+  const invalidateCampusQueries = () => {
+    void client.invalidateQueries({ queryKey: ["admin-records", resource, campusId] });
+    void client.invalidateQueries({ queryKey: ["admin-overview", campusId] });
+    void client.invalidateQueries({ queryKey: ["campus-buildings", campusId] });
+    void client.invalidateQueries({ queryKey: ["facility-search", campusId] });
+    void client.invalidateQueries({ queryKey: ["room-search", campusId] });
+  };
   const save = useMutation({
     mutationFn: (values: AdminValues) => saveAdminRecord(resource, campusId, values, selected?.id),
     onSuccess: () => {
       setDialogOpen(false);
       setSelected(null);
       setErrorText("");
-      void client.invalidateQueries({ queryKey: ["admin-records", resource, campusId] });
+      invalidateCampusQueries();
     },
-    onError: (error) => setErrorText(error instanceof Error ? error.message : "The record could not be saved."),
+    onError: (error) => setErrorText(extractErrorMessage(error, "The record could not be saved.")),
   });
   const remove = useMutation({
     mutationFn: (row: AdminRecord) => deleteAdminRecord(resource, campusId, row.id),
     onSuccess: () => {
       setDeleteTarget(null);
+      setDeleteError("");
       setErrorText("");
-      void client.invalidateQueries({ queryKey: ["admin-records", resource, campusId] });
+      invalidateCampusQueries();
     },
-    onError: (error) => setErrorText(error instanceof Error ? error.message : "The record could not be deleted."),
+    onError: (error) => setDeleteError(extractErrorMessage(error, "The record could not be deleted.")),
   });
   return (
     <>
       <PageTitle title={resourceTitles[resource]} description={`Manage ${resourceTitles[resource].toLowerCase()} for this campus.`} actions={
-        <Button onClick={() => { setSelected(null); setDialogOpen(true); }}>Add {resource === "users" ? "member" : resource.slice(0, -1)}</Button>
+        <Button onClick={() => { setSelected(null); setErrorText(""); setDialogOpen(true); }}>Add {singularLabels[resource]}</Button>
       } />
       {errorText && <ErrorState error={errorText} />}
       {rows.isLoading && <LoadingState />}
@@ -266,14 +491,59 @@ export function AdminResourcePage({ resource }: { resource: AdminResource }) {
         <Card className="table-card">
           <div className="table-scroll">
             <table>
-              <thead><tr><th>Name</th><th>Details</th><th>Status</th><th>Actions</th></tr></thead>
-              <tbody>{rows.data.map((row) => <tr key={row.id}><td>{row.name}</td><td>{row.detail}</td><td><StatusBadge>{row.status}</StatusBadge></td><td className="table-actions"><Button variant="secondary" onClick={() => { setSelected(row); setDialogOpen(true); }}>Edit</Button><Button variant="danger" onClick={() => setDeleteTarget(row)}>Delete</Button></td></tr>)}</tbody>
+              <thead>
+                {resource === "rooms" ? (
+                  <tr><th>Room No</th><th>Name</th><th>Building</th><th>Floor</th><th>Status</th><th>Actions</th></tr>
+                ) : (
+                  <tr><th>Name</th><th>Details</th><th>Status</th><th>Actions</th></tr>
+                )}
+              </thead>
+              <tbody>
+                {rows.data.map((row) => (
+                  <tr key={row.id}>
+                    {resource === "rooms" ? (
+                      <>
+                        <td><span className="room-badge">{row.code || "—"}</span></td>
+                        <td>{row.name}</td>
+                        <td>{row.buildingName ?? "—"}</td>
+                        <td>{row.floorName ?? "—"}</td>
+                      </>
+                    ) : (
+                      <>
+                        <td>{row.name}</td>
+                        <td>{row.detail}</td>
+                      </>
+                    )}
+                    <td><StatusBadge>{row.status}</StatusBadge></td>
+                    <td className="table-actions">
+                      <Button variant="secondary" onClick={() => { setSelected(row); setErrorText(""); setDialogOpen(true); }}>Edit</Button>
+                      <Button variant="danger" onClick={() => { setDeleteError(""); setDeleteTarget(row); }}>Delete</Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
             </table>
           </div>
         </Card>
       ) : null}
       {dialogOpen && <AdminRecordDialog resource={resource} record={selected} campusId={campusId} busy={save.isPending} errorText={errorText} onClose={() => { setDialogOpen(false); setErrorText(""); }} onSave={(values) => save.mutate(values)} />}
-      {deleteTarget && <ConfirmDialog title={`Delete ${deleteTarget.name}?`} message="This action may be blocked if related campus records still reference this item." confirmLabel="Delete" busy={remove.isPending} onCancel={() => setDeleteTarget(null)} onConfirm={() => remove.mutate(deleteTarget)} />}
+      {deleteTarget && (
+        <ConfirmDialog
+          title={`Delete ${deleteTarget.name}?`}
+          message={
+            resource === "buildings"
+              ? "Deleting this block will also remove its floors, rooms, facilities, and related map markers."
+              : resource === "floors"
+                ? "Deleting this floor will also remove its rooms, facilities, and floor map markers."
+                : "Are you sure you want to remove this record?"
+          }
+          confirmLabel="Delete"
+          busy={remove.isPending}
+          errorText={deleteError}
+          onCancel={() => { setDeleteTarget(null); setDeleteError(""); }}
+          onConfirm={() => remove.mutate(deleteTarget)}
+        />
+      )}
     </>
   );
 }
@@ -296,7 +566,8 @@ function AdminRecordDialog({
   onSave: (values: AdminValues) => void;
 }) {
   const [buildings, setBuildings] = useState<Array<{ id: string; name: string }>>([]);
-  const [floors, setFloors] = useState<Array<{ id: string; name: string }>>([]);
+  const [floors, setFloors] = useState<Array<{ id: string; name: string; building_id: string }>>([]);
+  const [selectedBuildingId, setSelectedBuildingId] = useState(record?.buildingId ?? "");
   const [dataError, setDataError] = useState("");
   useEffect(() => {
     if (!["floors", "facilities", "rooms"].includes(resource)) return;
@@ -307,13 +578,16 @@ function AdminRecordDialog({
       if (!active) return;
       if (buildingError) { setDataError(buildingError.message); return; }
       setBuildings(buildingData);
-      const { data: floorData, error: floorError } = await client.from("floors").select("id,name").eq("campus_id", campusId).order("level");
+      const { data: floorData, error: floorError } = await client.from("floors").select("id,name,building_id").eq("campus_id", campusId).order("level");
       if (!active) return;
       if (floorError) setDataError(floorError.message);
       else setFloors(floorData);
     })();
     return () => { active = false; };
   }, [campusId, resource]);
+  const visibleFloors = selectedBuildingId
+    ? floors.filter((item) => item.building_id === selectedBuildingId)
+    : floors;
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -325,7 +599,6 @@ function AdminRecordDialog({
       category: String(form.get("category") ?? "Academic").trim(),
       buildingId: String(form.get("buildingId") ?? ""),
       floorId: String(form.get("floorId") ?? ""),
-      level: String(form.get("level") ?? "0"),
       userId: String(form.get("userId") ?? "").trim(),
       role: String(form.get("role") ?? "student") as AdminValues["role"],
     });
@@ -333,21 +606,32 @@ function AdminRecordDialog({
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
       <section aria-modal="true" className="dialog form-dialog" role="dialog" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="section-heading compact"><h2>{record ? "Edit" : "Add"} {resourceTitles[resource].replace(/s$/, "")}</h2><Button variant="ghost" onClick={onClose}>Close</Button></div>
+        <div className="section-heading compact"><h2>{record ? "Edit" : "Add"} {singularLabels[resource]}</h2><Button variant="ghost" onClick={onClose}>Close</Button></div>
         {(errorText || dataError) && <ErrorState error={errorText || dataError} />}
         <form className="form-stack" onSubmit={submit}>
           {resource === "users" ? <>
             <FormField label="Existing user's auth UUID"><input defaultValue={record?.userId ?? ""} disabled={Boolean(record)} name="userId" required /></FormField>
-            <FormField label="Role"><select defaultValue={record?.detail ?? "student"} name="role"><option value="student">Student</option><option value="faculty">Faculty</option><option value="campus_admin">Campus administrator</option></select></FormField>
+            <FormField label="Role"><select defaultValue={record?.role ?? "student"} name="role"><option value="student">Student</option><option value="faculty">Faculty</option><option value="campus_admin">Campus administrator</option></select></FormField>
           </> : <>
               <FormField label={resource === "rooms" ? "Room name" : "Name"}><input defaultValue={record?.name ?? ""} name="name" required /></FormField>
-              {(resource === "buildings" || resource === "rooms") && <FormField label={resource === "rooms" ? "Room code" : "Building code"}><input defaultValue={record?.code ?? ""} name="code" /></FormField>}
-            {resource === "floors" && <FormField label="Level"><input name="level" required type="number" /></FormField>}
-            {resource === "facilities" && <FormField label="Category"><input defaultValue={record?.category ?? ""} name="category" required /></FormField>}
-            {(resource === "floors" || resource === "rooms" || resource === "facilities") && <FormField label="Building"><select defaultValue={record?.buildingId ?? ""} name="buildingId" required><option value="">Select a building</option>{buildings.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
-            {resource === "rooms" && <FormField label="Floor"><select defaultValue={record?.floorId ?? ""} name="floorId" required><option value="">Select a floor</option>{floors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
-            {resource === "facilities" && <FormField label="Floor (optional)"><select defaultValue="" name="floorId"><option value="">No floor</option>{floors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
-            <FormField label="Description"><textarea defaultValue="" name="description" rows={3} /></FormField>
+              {(resource === "buildings" || resource === "rooms") && <FormField label={resource === "rooms" ? "Room no" : "Building code"}><input defaultValue={record?.code ?? ""} name="code" required={resource === "rooms"} /></FormField>}
+            {resource === "facilities" && (
+              <FormField label="Category">
+                <select defaultValue={record?.category ?? ""} name="category" required>
+                  <option value="">Select a category</option>
+                  {facilityCategories.map((item) => (
+                    <option key={item} value={item}>{item === "Academic" ? "Academics" : item}</option>
+                  ))}
+                  {record?.category && !facilityCategories.includes(record.category) && (
+                    <option value={record.category}>{record.category}</option>
+                  )}
+                </select>
+              </FormField>
+            )}
+            {(resource === "floors" || resource === "rooms" || resource === "facilities") && <FormField label="Building"><select name="buildingId" required value={selectedBuildingId} onChange={(event) => setSelectedBuildingId(event.target.value)}><option value="">Select a building</option>{buildings.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
+            {resource === "rooms" && <FormField label="Floor"><select defaultValue={record?.floorId ?? ""} name="floorId" required><option value="">Select a floor</option>{visibleFloors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
+            {resource === "facilities" && <FormField label="Floor (optional)"><select defaultValue={record?.floorId ?? ""} name="floorId"><option value="">No floor</option>{visibleFloors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
+            <FormField label="Description"><textarea defaultValue={record?.description ?? ""} name="description" rows={3} /></FormField>
           </>}
           <Button disabled={busy || Boolean(dataError)} type="submit">{busy ? "Saving…" : "Save"}</Button>
         </form>
@@ -615,7 +899,7 @@ export function MapManagementPage() {
           {mapType === "floor" && <FormField label="Floor">
             <select onChange={(event) => setFloorId(event.target.value)} value={floorId}>
               <option value="">Choose a floor</option>
-              {data.data?.floors.map((floor) => <option key={floor.id} value={floor.id}>{floor.name} · Level {floor.level}</option>)}
+              {data.data?.floors.map((floor) => <option key={floor.id} value={floor.id}>{floor.name}</option>)}
             </select>
           </FormField>}
         </div>
@@ -818,8 +1102,8 @@ export function ReportsPage() {
       {query.isLoading && <LoadingState />}
       {query.error && <ErrorState error={query.error} />}
       {query.data && <div className="dashboard-columns">
-        <Card><h2>Facilities by category</h2><div className="chart-frame"><ResponsiveContainer width="100%" height="100%"><BarChart data={query.data.categories}><CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="category" /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="count" fill="#2563eb" /></BarChart></ResponsiveContainer></div></Card>
-        <Card><h2>Feedback status</h2><div className="chart-frame"><ResponsiveContainer width="100%" height="100%"><BarChart data={query.data.feedback}><CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="status" /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="count" fill="#5283ed" /></BarChart></ResponsiveContainer></div></Card>
+        <Card><h2>Facilities by category</h2><div className="chart-frame"><ResponsiveContainer width="100%" height="100%"><BarChart data={query.data.categories}><CartesianGrid stroke="#E5E7EB" strokeDasharray="3 3" /><XAxis dataKey="category" /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="count" fill="#E87922" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer></div></Card>
+        <Card><h2>Feedback status</h2><div className="chart-frame"><ResponsiveContainer width="100%" height="100%"><BarChart data={query.data.feedback}><CartesianGrid stroke="#E5E7EB" strokeDasharray="3 3" /><XAxis dataKey="status" /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="count" fill="#242529" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer></div></Card>
       </div>}
       <p className="form-note">Reports use live records; the current chart query is limited to 5,000 records and is not a time-series analytics pipeline.</p>
     </>

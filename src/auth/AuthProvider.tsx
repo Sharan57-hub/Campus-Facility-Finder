@@ -18,7 +18,13 @@ type AuthState = {
   loading: boolean;
   refreshMemberships: () => Promise<void>;
   signIn: (email: string, password: string) => Promise<void>;
-  signUp: (email: string, password: string, displayName: string) => Promise<void>;
+  signUp: (
+    email: string,
+    password: string,
+    displayName: string,
+    role?: "student" | "campus_admin",
+    campusId?: string | null,
+  ) => Promise<{ userId: string | null; hasSession: boolean }>;
   signOut: () => Promise<void>;
   requestPasswordReset: (email: string) => Promise<void>;
 };
@@ -38,12 +44,59 @@ export function AuthProvider({ children }: PropsWithChildren) {
       return;
     }
 
+    const metadataName =
+      typeof authData.user.user_metadata?.display_name === "string"
+        ? authData.user.user_metadata.display_name.trim()
+        : "";
+    if (metadataName) {
+      const { data: profile } = await client
+        .from("profiles")
+        .select("display_name")
+        .eq("id", authData.user.id)
+        .maybeSingle();
+      if (profile && !profile.display_name.trim()) {
+        await client
+          .from("profiles")
+          .update({ display_name: metadataName.slice(0, 120) })
+          .eq("id", authData.user.id);
+      }
+    }
+
     const { data, error } = await client
       .from("institution_members")
       .select("*")
       .eq("user_id", authData.user.id)
       .eq("status", "active");
     if (error) throw error;
+
+    if (!data.length) {
+      const requestedRole =
+        typeof authData.user.user_metadata?.requested_role === "string"
+          ? authData.user.user_metadata.requested_role
+          : null;
+      const requestedCampusId =
+        typeof authData.user.user_metadata?.campus_id === "string" &&
+        authData.user.user_metadata.campus_id.trim()
+          ? authData.user.user_metadata.campus_id.trim()
+          : null;
+
+      const { error: provisionError } = await client.rpc("ensure_user_membership", {
+        requested_role: requestedRole,
+        target_campus_id: requestedCampusId,
+      });
+
+      if (!provisionError) {
+        const { data: provisioned, error: retryError } = await client
+          .from("institution_members")
+          .select("*")
+          .eq("user_id", authData.user.id)
+          .eq("status", "active");
+        if (retryError) throw retryError;
+        setMemberships(provisioned);
+        return;
+      }
+    }
+
     setMemberships(data);
   }, []);
 
@@ -76,10 +129,15 @@ export function AuthProvider({ children }: PropsWithChildren) {
         setLoading(false);
         return;
       }
+      setLoading(true);
       queueMicrotask(() => {
-        void refreshMemberships().catch((error: unknown) => {
-          console.error("Could not refresh institution memberships.", error);
-        });
+        void refreshMemberships()
+          .catch((error: unknown) => {
+            console.error("Could not refresh institution memberships.", error);
+          })
+          .finally(() => {
+            if (active) setLoading(false);
+          });
       });
     });
 
@@ -89,21 +147,45 @@ export function AuthProvider({ children }: PropsWithChildren) {
     };
   }, [refreshMemberships]);
 
-  const signIn = useCallback(async (email: string, password: string) => {
-    const { error } = await requireSupabase().auth.signInWithPassword({ email, password });
-    if (error) throw error;
-  }, []);
+  const signIn = useCallback(
+    async (email: string, password: string) => {
+      const { data, error } = await requireSupabase().auth.signInWithPassword({ email, password });
+      if (error) throw error;
+      if (data.session) {
+        setSession(data.session);
+        await refreshMemberships();
+      }
+    },
+    [refreshMemberships],
+  );
 
   const signUp = useCallback(
-    async (email: string, password: string, displayName: string) => {
-      const { error } = await requireSupabase().auth.signUp({
+    async (
+      email: string,
+      password: string,
+      displayName: string,
+      role: "student" | "campus_admin" = "student",
+      campusId: string | null = null,
+    ) => {
+      const { data, error } = await requireSupabase().auth.signUp({
         email,
         password,
-        options: { data: { display_name: displayName } },
+        options: {
+          data: {
+            display_name: displayName,
+            requested_role: role,
+            campus_id: campusId,
+          },
+        },
       });
       if (error) throw error;
+      if (data.session) {
+        setSession(data.session);
+        await refreshMemberships();
+      }
+      return { userId: data.user?.id ?? null, hasSession: Boolean(data.session) };
     },
-    [],
+    [refreshMemberships],
   );
 
   const signOut = useCallback(async () => {

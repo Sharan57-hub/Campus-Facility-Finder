@@ -20,7 +20,7 @@
 
 ## Known gaps before production
 
-- No invitation/Edge Function exists. The admin UI currently works with an existing user ID; do not add privileged Auth user creation in the browser.
+- New signups automatically receive an active `student` or `campus_admin` membership via `public.handle_new_auth_user()` without email verification.
 - SQL migrations and RLS policies have not been applied to a database or tested with multiple tenants.
 - Review rate limiting, CAPTCHA/abuse controls for public feedback, Auth email verification, password policy, and account recovery redirects in the chosen Supabase project.
 - Verify row policies after any new table, RPC, storage object path, or admin action is added.

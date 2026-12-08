@@ -128,6 +128,7 @@ export function ConfirmDialog({
   message,
   confirmLabel = "Confirm",
   busy = false,
+  errorText = "",
   onConfirm,
   onCancel,
 }: {
@@ -135,6 +136,7 @@ export function ConfirmDialog({
   message: string;
   confirmLabel?: string;
   busy?: boolean;
+  errorText?: string;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -149,6 +151,7 @@ export function ConfirmDialog({
       >
         <h2 id="dialog-title">{title}</h2>
         <p>{message}</p>
+        {errorText && <ErrorState error={new Error(errorText)} />}
         <div className="form-actions">
           <Button variant="secondary" onClick={onCancel}>
             Cancel

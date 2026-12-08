@@ -1,7 +1,8 @@
 import { Menu, X } from "lucide-react";
 import { useState, type PropsWithChildren } from "react";
-import { Link, NavLink } from "react-router-dom";
+import { Link, NavLink, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui";
+import { useSelectedEntryRole } from "@/lib/roleSelection";
 import routeIcon from "@/assets/figma/brand-route.svg";
 
 const publicLinks = [
@@ -13,6 +14,15 @@ const publicLinks = [
 
 export function PublicLayout({ children }: PropsWithChildren) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [selectedRole, setSelectedRole] = useSelectedEntryRole();
+  const navigate = useNavigate();
+
+  function handleChangeRole() {
+    setMenuOpen(false);
+    setSelectedRole(null);
+    navigate("/");
+  }
+
   return (
     <div className="public-layout">
       <header className="public-header">
@@ -22,7 +32,7 @@ export function PublicLayout({ children }: PropsWithChildren) {
           </span>
           <span className="brand-copy">
             <strong>Campus Facility Finder</strong>
-            <small>WESTBRIDGE UNIVERSITY</small>
+            <small>REVA UNIVERSITY</small>
           </span>
         </Link>
         <nav aria-label="Main navigation" className={menuOpen ? "public-nav open" : "public-nav"}>
@@ -31,6 +41,11 @@ export function PublicLayout({ children }: PropsWithChildren) {
               {link.label}
             </NavLink>
           ))}
+          {selectedRole && (
+            <button className="nav-role-button" onClick={handleChangeRole} type="button">
+              Switch role
+            </button>
+          )}
           <Button className="mobile-login" to="/login">
             Login
           </Button>
@@ -45,15 +60,22 @@ export function PublicLayout({ children }: PropsWithChildren) {
           {menuOpen ? <X size={18} /> : <Menu size={18} />}
           <span className="sr-only">Menu</span>
         </Button>
-        <Button className="desktop-login" to="/login">
-          Login
-        </Button>
+        <div className="header-actions">
+          {selectedRole && (
+            <Button className="desktop-role-switch" variant="secondary" onClick={handleChangeRole}>
+              Switch role
+            </Button>
+          )}
+          <Button className="desktop-login" to="/login">
+            Login
+          </Button>
+        </div>
       </header>
       <main>{children}</main>
       <footer className="public-footer">
         <div>
           <strong>Campus Facility Finder</strong>
-          <span>Westbridge University · Campus navigation</span>
+          <span>Reva University · Campus navigation</span>
         </div>
         <nav aria-label="Footer navigation">
           <Link to="/map">Explore campus</Link>

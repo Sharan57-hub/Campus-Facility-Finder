@@ -226,6 +226,25 @@ export interface Database {
         Args: { target_map_id: string };
         Returns: undefined;
       };
+      ensure_user_membership: {
+        Args: { requested_role?: string | null; target_campus_id?: string | null };
+        Returns: undefined;
+      };
+      list_campus_members_with_profiles: {
+        Args: { target_campus_id: string };
+        Returns: Array<{
+          id: string;
+          user_id: string;
+          role: "student" | "faculty" | "campus_admin";
+          status: "pending" | "active" | "suspended";
+          display_name: string;
+          email: string;
+        }>;
+      };
+      delete_campus_resource: {
+        Args: { target_campus_id: string; resource_type: string; target_id: string };
+        Returns: undefined;
+      };
     };
     Enums: {
       member_role: "student" | "faculty" | "campus_admin";

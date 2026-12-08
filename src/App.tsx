@@ -1,9 +1,11 @@
 import { Navigate, Route, Routes, useParams } from "react-router-dom";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/auth/AuthProvider";
-import { Button, Card, EmptyState, LoadingState } from "@/components/ui";
+import { Button, Card, EmptyState, ErrorState, LoadingState } from "@/components/ui";
 import { WorkspaceLayout } from "@/layouts/WorkspaceLayout";
 import { PublicLayout } from "@/layouts/PublicLayout";
+import { requireSupabase } from "@/lib/supabase";
 import {
   AboutPage,
   CampusLandingRedirect,
@@ -18,6 +20,7 @@ import {
 import {
   AnnouncementsPage,
   BuildingDetailsPage,
+  BuildingsDirectoryPage,
   CampusDashboardPage,
   CampusMapPage,
   DirectionsPage,
@@ -89,17 +92,53 @@ function Workspace({
 }
 
 function AppEntry() {
-  const { memberships, loading } = useAuth();
-  if (loading) return <LoadingState label="Loading your campus access…" />;
+  const { memberships, loading, refreshMemberships } = useAuth();
+  const [retryError, setRetryError] = useState("");
+  const [retrying, setRetrying] = useState(false);
   const membership = memberships.find((item) => item.status === "active");
+  const institutionCampuses = useQuery({
+    queryKey: ["institution-campuses", membership?.institution_id],
+    queryFn: async () => {
+      const { data, error } = await requireSupabase()
+        .from("campuses")
+        .select("id,name,description")
+        .eq("institution_id", membership!.institution_id)
+        .eq("is_active", true)
+        .order("name");
+      if (error) throw error;
+      return data;
+    },
+    enabled: Boolean(!loading && membership && membership.campus_id === null),
+  });
+
+  if (loading) return <LoadingState label="Loading your campus access…" />;
   if (!membership) {
     return (
       <PublicLayout>
         <section className="page-section narrow-section">
-          <Card>
+          <Card className="form-stack">
             <h1>No campus membership</h1>
-            <p className="muted">Ask a campus administrator to add your account to a campus.</p>
-            <Button to="/">Explore public campuses</Button>
+            <p className="muted">
+              Your account is signed in, but no active campus membership was found yet. Run the latest Supabase migrations (including <code>202612070006_direct_signup_membership.sql</code>) so REVA University's campus and automatic membership provisioning are enabled, then retry.
+            </p>
+            {retryError && <ErrorState error={new Error(retryError)} />}
+            <div className="admin-choice-actions">
+              <Button
+                disabled={retrying}
+                onClick={() => {
+                  setRetryError("");
+                  setRetrying(true);
+                  void refreshMemberships()
+                    .catch((error: unknown) => {
+                      setRetryError(error instanceof Error ? error.message : "Could not load campus membership.");
+                    })
+                    .finally(() => setRetrying(false));
+                }}
+              >
+                {retrying ? "Checking…" : "Retry campus access"}
+              </Button>
+              <Button to="/" variant="secondary">Return to role selection</Button>
+            </div>
           </Card>
         </section>
       </PublicLayout>
@@ -110,10 +149,52 @@ function AppEntry() {
       ? `/admin/${membership.campus_id ?? ""}`
       : `/app/${membership.campus_id ?? ""}/${membership.role}`;
   if (membership.campus_id === null) {
+    if (institutionCampuses.isLoading) return <LoadingState label="Loading your campuses…" />;
+    if (institutionCampuses.error) {
+      return (
+        <PublicLayout>
+          <section className="page-section">
+            <ErrorState error={institutionCampuses.error} />
+          </section>
+        </PublicLayout>
+      );
+    }
+    const firstCampus = institutionCampuses.data?.[0];
+    if (institutionCampuses.data?.length === 1 && firstCampus) {
+      const target =
+        membership.role === "campus_admin"
+          ? `/admin/${firstCampus.id}`
+          : `/app/${firstCampus.id}/${membership.role}`;
+      return <Navigate replace to={target} />;
+    }
     return (
       <PublicLayout>
         <section className="page-section">
-          <EmptyState title="Choose a campus" description="Your institution membership spans campuses. Open a public campus or contact an administrator for a campus-specific assignment." action={<Button to="/map">Choose a campus</Button>} />
+          {institutionCampuses.data?.length ? (
+            <div className="campus-grid">
+              {institutionCampuses.data.map((campus) => (
+                <Card className="destination-card" key={campus.id}>
+                  <h2>{campus.name}</h2>
+                  <p>{campus.description ?? "Open campus workspace."}</p>
+                  <Button
+                    to={
+                      membership.role === "campus_admin"
+                        ? `/admin/${campus.id}`
+                        : `/app/${campus.id}/${membership.role}`
+                    }
+                  >
+                    Open workspace
+                  </Button>
+                </Card>
+              ))}
+            </div>
+          ) : (
+            <EmptyState
+              title="No active campuses"
+              description="Create or activate a campus in Supabase before opening the workspace."
+              action={<Button to="/">Return to home</Button>}
+            />
+          )}
         </section>
       </PublicLayout>
     );
@@ -156,7 +237,7 @@ export function App() {
       <Route element={<Workspace mode="faculty" role="faculty"><CampusDashboardPage mode="faculty" /></Workspace>} path="/app/:campusId/faculty" />
       <Route element={<Workspace mode="student" role={["student", "faculty"]}><CampusMapPage /></Workspace>} path="/app/:campusId/student/map" />
       <Route element={<Workspace mode="student" role={["student", "faculty"]}><FacilitySearchPage /></Workspace>} path="/app/:campusId/student/facilities" />
-      <Route element={<Workspace mode="student" role={["student", "faculty"]}><FacilitySearchPage /></Workspace>} path="/app/:campusId/student/buildings" />
+      <Route element={<Workspace mode="student" role={["student", "faculty"]}><BuildingsDirectoryPage /></Workspace>} path="/app/:campusId/student/buildings" />
       <Route element={<Workspace mode="student" role={["student", "faculty"]}><BuildingDetailsPage /></Workspace>} path="/app/:campusId/student/buildings/:buildingId" />
       <Route element={<Workspace mode="student" role={["student", "faculty"]}><DirectionsPage /></Workspace>} path="/app/:campusId/student/directions" />
       <Route element={<Workspace mode="student" role={["student", "faculty"]}><FavouritesPage /></Workspace>} path="/app/:campusId/student/favourites" />
@@ -165,7 +246,7 @@ export function App() {
       <Route element={<Workspace mode="student" role={["student", "faculty"]}><AnnouncementsPage /></Workspace>} path="/app/:campusId/student/announcements" />
       <Route element={<Workspace mode="faculty" role="faculty"><CampusMapPage /></Workspace>} path="/app/:campusId/faculty/map" />
       <Route element={<Workspace mode="faculty" role="faculty"><FacilitySearchPage mode="faculty" /></Workspace>} path="/app/:campusId/faculty/facilities" />
-      <Route element={<Workspace mode="faculty" role="faculty"><FacilitySearchPage mode="faculty" /></Workspace>} path="/app/:campusId/faculty/buildings" />
+      <Route element={<Workspace mode="faculty" role="faculty"><BuildingsDirectoryPage mode="faculty" /></Workspace>} path="/app/:campusId/faculty/buildings" />
       <Route element={<Workspace mode="faculty" role="faculty"><BuildingDetailsPage mode="faculty" /></Workspace>} path="/app/:campusId/faculty/buildings/:buildingId" />
       <Route element={<Workspace mode="faculty" role="faculty"><DirectionsPage /></Workspace>} path="/app/:campusId/faculty/directions" />
       <Route element={<Workspace mode="faculty" role="faculty"><FavouritesPage mode="faculty" /></Workspace>} path="/app/:campusId/faculty/favourites" />

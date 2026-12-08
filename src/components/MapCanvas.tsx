@@ -14,6 +14,12 @@ const markerIcon = L.divIcon({
   iconAnchor: [9, 9],
   iconSize: [18, 18],
 });
+const selectedMarkerIcon = L.divIcon({
+  className: "campus-marker-icon selected",
+  html: "<span></span>",
+  iconAnchor: [9, 9],
+  iconSize: [18, 18],
+});
 
 function MapClickHandler({ onMapClick }: { onMapClick?: (point: { x: number; y: number }) => void }) {
   useMapEvents({
@@ -61,8 +67,8 @@ export function MapCanvas({
         {markers.map((marker) => {
           const position: [number, number] = [-marker.y, marker.x];
           const pathOptions = {
-            color: "#ffffff",
-            fillColor: marker.marker_type === "selected" ? "#2563eb" : "#172554",
+            color: "#FFFFFF",
+            fillColor: marker.marker_type === "selected" ? "#E87922" : marker.marker_type === "route" ? "#6B7280" : "#242529",
             fillOpacity: 1,
             weight: 2,
           };
@@ -78,7 +84,7 @@ export function MapCanvas({
                   });
                 },
               }}
-              icon={markerIcon}
+              icon={marker.marker_type === "selected" ? selectedMarkerIcon : markerIcon}
               key={marker.id}
               position={position}
             >
@@ -91,7 +97,7 @@ export function MapCanvas({
           );
         })}
         {routePositions.length > 1 && (
-          <Polyline positions={routePositions} pathOptions={{ color: "#2563eb", weight: 5 }} />
+          <Polyline positions={routePositions} pathOptions={{ color: "#E87922", weight: 5 }} />
         )}
         <MapClickHandler onMapClick={onMapClick} />
       </MapContainer>

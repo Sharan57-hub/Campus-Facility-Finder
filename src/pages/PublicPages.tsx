@@ -1,12 +1,13 @@
 import { useState } from "react";
-import { Building2 } from "lucide-react";
+import { Building2, Compass, GraduationCap, ShieldCheck } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/auth/AuthProvider";
 import { Button, Card, EmptyState, ErrorState, FormField, LoadingState, PageTitle } from "@/components/ui";
+import { useSelectedEntryRole } from "@/lib/roleSelection";
 import { requireSupabase } from "@/lib/supabase";
 import { listPublicCampuses } from "@/services/campus";
 import { PublicLayout } from "@/layouts/PublicLayout";
@@ -45,20 +46,114 @@ const signupSchema = z.object({
   name: z.string().min(2, "Enter your name."),
   email: z.string().email("Enter a valid email address."),
   password: z.string().min(8, "Use at least 8 characters."),
+  campusId: z.string().optional(),
 });
 
 export function HomePage() {
   const navigate = useNavigate();
+  const [selectedRole, setSelectedRole] = useSelectedEntryRole();
+  const [adminChoiceOpen, setAdminChoiceOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
   const { data: campuses, isLoading, error } = useQuery({
     queryKey: ["public-campuses"],
     queryFn: listPublicCampuses,
+    enabled: selectedRole !== null,
   });
+
+  if (selectedRole === null) {
+    return (
+      <PublicLayout>
+        <section className="role-gate-section">
+          <div className="role-gate-header">
+            <span className="eyebrow hero-eyebrow"><img alt="" src={pinIcon} />REVA UNIVERSITY</span>
+            <h1>Welcome to Campus Facility Finder</h1>
+            <p className="muted">
+              {adminChoiceOpen
+                ? "Sign in with an existing administrator account, or create a new administrator account to get started immediately."
+                : "Select your role to continue to the Reva University campus portal."}
+            </p>
+          </div>
+          {!adminChoiceOpen ? (
+            <div className="role-grid">
+              <Card className="role-card">
+                <span className="icon-tile"><GraduationCap size={20} /></span>
+                <h2>Student</h2>
+                <p>Sign in or create a student account to save favourite places and plan campus routes.</p>
+                <Button
+                  onClick={() => {
+                    setSelectedRole("student");
+                    navigate("/login?role=student");
+                  }}
+                >
+                  Continue as Student
+                </Button>
+              </Card>
+              <Card className="role-card">
+                <span className="icon-tile"><Compass size={20} /></span>
+                <h2>Visitor</h2>
+                <p>Explore Reva University maps, buildings, facilities, and walking directions without signing in.</p>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setSelectedRole("visitor");
+                  }}
+                >
+                  Continue as Visitor
+                </Button>
+              </Card>
+              <Card className="role-card">
+                <span className="icon-tile"><ShieldCheck size={20} /></span>
+                <h2>Administrator</h2>
+                <p>Manage campus buildings, maps, walking routes, QR codes, and facility records.</p>
+                <Button
+                  variant="secondary"
+                  onClick={() => setAdminChoiceOpen(true)}
+                >
+                  Continue as Administrator
+                </Button>
+              </Card>
+            </div>
+          ) : (
+            <Card className="admin-choice-card">
+              <p className="eyebrow">REVA UNIVERSITY · ADMINISTRATOR</p>
+              <h2>Administrator access</h2>
+              <p className="muted">
+                Sign in to an existing administrator account, or create a new administrator account and start managing campus buildings, maps, and facilities right away.
+              </p>
+              <div className="admin-choice-actions">
+                <Button
+                  onClick={() => {
+                    setSelectedRole("admin");
+                    navigate("/login?role=admin");
+                  }}
+                >
+                  Sign in
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setSelectedRole("admin");
+                    navigate("/register?role=admin");
+                  }}
+                >
+                  Create account
+                </Button>
+                <Button variant="ghost" onClick={() => setAdminChoiceOpen(false)}>
+                  Back to role options
+                </Button>
+              </div>
+            </Card>
+          )}
+        </section>
+      </PublicLayout>
+    );
+  }
+
   return (
     <PublicLayout>
       <section className="hero">
         <div className="hero-copy">
-          <span className="eyebrow hero-eyebrow"><img alt="" src={pinIcon} />WESTBRIDGE UNIVERSITY</span>
+          <span className="eyebrow hero-eyebrow"><img alt="" src={pinIcon} />REVA UNIVERSITY</span>
           <h1>Find Anything.<br />Anywhere on Campus.</h1>
           <h2>Find your destination. Explore your campus.</h2>
           <p>Find classrooms, facilities, services, and accessible routes across your campus.</p>
@@ -135,7 +230,7 @@ export function HomePage() {
         </div>
         <div className="campus-feature-actions">
           <Button to="/map" icon={<img alt="" className="button-icon" src={mapIcon} />}>Open the campus map</Button>
-          <Button to="/about" variant="secondary">Learn about Westbridge</Button>
+          <Button to="/about" variant="secondary">Learn about Reva University</Button>
         </div>
       </section>
     </PublicLayout>
@@ -175,7 +270,7 @@ export function AboutPage() {
   return (
     <PublicLayout>
       <section className="page-section">
-        <PageTitle eyebrow="WESTBRIDGE UNIVERSITY" title="One campus. More ways to explore." description="Campus Facility Finder brings buildings, rooms, and walking routes together in one place." />
+        <PageTitle eyebrow="REVA UNIVERSITY" title="One campus. More ways to explore." description="Campus Facility Finder brings buildings, rooms, and walking routes together in one place." />
         <div className="three-grid feature-grid">
           <Card><h2>For visitors</h2><p>Find public destinations and essential campus services.</p></Card>
           <Card><h2>For students and faculty</h2><p>Search facilities, view details, and plan routes around campus.</p></Card>
@@ -261,6 +356,9 @@ export function ContactPage() {
 export function LoginPage() {
   const { signIn } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const isAdminLogin = searchParams.get("role") === "admin";
+  const isStudentLogin = searchParams.get("role") === "student";
   const [formError, setFormError] = useState("");
   const form = useForm<z.infer<typeof loginSchema>>({ resolver: zodResolver(loginSchema) });
   const onSubmit = form.handleSubmit(async ({ email, password }) => {
@@ -276,15 +374,29 @@ export function LoginPage() {
     <PublicLayout>
       <section className="auth-page">
         <div className="auth-intro">
-          <p className="eyebrow">WESTBRIDGE UNIVERSITY</p>
+          <p className="eyebrow">REVA UNIVERSITY</p>
           <h1>Your campus, one step closer.</h1>
-          <p>Sign in to save your favourite places, revisit routes, and pick up where you left off.</p>
+          <p>
+            {isAdminLogin
+              ? "Sign in with your administrator account to manage Reva University buildings, maps, and facilities."
+              : "Sign in to save your favourite places, revisit routes, and pick up where you left off."}
+          </p>
           <Button to="/map" variant="secondary">Explore campus</Button>
         </div>
         <Card className="auth-card">
-          <p className="eyebrow">YOUR CAMPUS ACCOUNT</p>
-          <h2>Welcome back</h2>
-          <p className="muted">Sign in with your university email.</p>
+          <p className="eyebrow">
+            {isAdminLogin
+              ? "REVA UNIVERSITY · ADMINISTRATOR"
+              : isStudentLogin
+                ? "REVA UNIVERSITY · STUDENT"
+                : "YOUR CAMPUS ACCOUNT"}
+          </p>
+          <h2>{isAdminLogin ? "Administrator sign in" : "Welcome back"}</h2>
+          <p className="muted">
+            {isAdminLogin
+              ? "Sign in with your university administrator email."
+              : "Sign in with your university email."}
+          </p>
           {formError && <p className="alert alert-error" role="alert">{formError}</p>}
           <form className="form-stack" onSubmit={(event) => void onSubmit(event)}>
             <FormField error={form.formState.errors.email?.message} label="University email">
@@ -296,7 +408,13 @@ export function LoginPage() {
             <Link className="text-link align-end" to="/forgot-password">Forgot password?</Link>
             <Button disabled={form.formState.isSubmitting} type="submit">{form.formState.isSubmitting ? "Signing in…" : "Sign in"}</Button>
           </form>
-          <p className="auth-bottom">New student? <Link to="/register">Create an account</Link></p>
+          <p className="auth-bottom">
+            {isAdminLogin ? (
+              <>Need an administrator account? <Link to="/register?role=admin">Create account</Link></>
+            ) : (
+              <>New student? <Link to="/register?role=student">Create an account</Link></>
+            )}
+          </p>
         </Card>
       </section>
     </PublicLayout>
@@ -305,15 +423,33 @@ export function LoginPage() {
 
 export function RegisterPage() {
   const { signUp } = useAuth();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const isAdminAccount = searchParams.get("role") === "admin";
+  const campuses = useQuery({
+    queryKey: ["public-campuses"],
+    queryFn: listPublicCampuses,
+  });
   const form = useForm<z.infer<typeof signupSchema>>({ resolver: zodResolver(signupSchema) });
   const [message, setMessage] = useState("");
   const [errorText, setErrorText] = useState("");
-  const onSubmit = form.handleSubmit(async ({ name, email, password }) => {
+  const onSubmit = form.handleSubmit(async ({ name, email, password, campusId }) => {
     setMessage("");
     setErrorText("");
     try {
-      await signUp(email, password, name);
-      setMessage("Account request submitted. Check your email if verification is enabled, then ask a campus administrator to grant institution access.");
+      const { hasSession } = await signUp(
+        email,
+        password,
+        name,
+        isAdminAccount ? "campus_admin" : "student",
+        campusId || null,
+      );
+      if (hasSession) {
+        navigate("/app", { replace: true });
+        return;
+      }
+      setMessage("Account created. Sign in with your email and password to open your workspace.");
+      form.reset();
     } catch (error) {
       setErrorText(error instanceof Error ? error.message : "Registration failed.");
     }
@@ -322,16 +458,38 @@ export function RegisterPage() {
     <PublicLayout>
       <section className="page-section narrow-section">
         <Card className="auth-card">
-          <p className="eyebrow">YOUR CAMPUS ACCOUNT</p><h1>Create an account</h1>
+          <p className="eyebrow">
+            {isAdminAccount ? "REVA UNIVERSITY · ADMINISTRATOR" : "REVA UNIVERSITY · STUDENT"}
+          </p>
+          <h1>{isAdminAccount ? "Create administrator account" : "Create student account"}</h1>
+          <p className="muted">
+            {isAdminAccount
+              ? "Create your Reva University administrator account and start managing campus facilities right away."
+              : "Create your Reva University student account and start exploring campus immediately."}
+          </p>
           {message && <p className="alert alert-success" role="status">{message}</p>}
           {errorText && <p className="alert alert-error" role="alert">{errorText}</p>}
           <form className="form-stack" onSubmit={(event) => void onSubmit(event)}>
             <FormField label="Full name" error={form.formState.errors.name?.message}><input autoComplete="name" {...form.register("name")} /></FormField>
-            <FormField label="Email" error={form.formState.errors.email?.message}><input autoComplete="email" type="email" {...form.register("email")} /></FormField>
+            <FormField label={isAdminAccount ? "University email" : "Email"} error={form.formState.errors.email?.message}><input autoComplete="email" type="email" {...form.register("email")} /></FormField>
             <FormField label="Password" error={form.formState.errors.password?.message}><input autoComplete="new-password" type="password" {...form.register("password")} /></FormField>
-            <p className="form-note">Registration does not grant campus membership or an administrator role. Access must be approved by a campus administrator.</p>
-            <Button disabled={form.formState.isSubmitting} type="submit">{form.formState.isSubmitting ? "Creating…" : "Create account"}</Button>
+            {!!campuses.data?.length && (
+              <FormField label="Campus (optional)">
+                <select defaultValue="" {...form.register("campusId")}>
+                  <option value="">Default campus</option>
+                  {campuses.data.map((campus) => (
+                    <option key={campus.id} value={campus.id}>{campus.name}</option>
+                  ))}
+                </select>
+              </FormField>
+            )}
+            <Button disabled={form.formState.isSubmitting} type="submit">
+              {form.formState.isSubmitting ? "Creating account…" : "Create account"}
+            </Button>
           </form>
+          <p className="auth-bottom">
+            Already have an account? <Link to={isAdminAccount ? "/login?role=admin" : "/login?role=student"}>Sign in</Link>
+          </p>
         </Card>
       </section>
     </PublicLayout>
@@ -411,7 +569,7 @@ export function MapEntryPage() {
   return (
     <PublicLayout>
       <section className="page-section">
-        <PageTitle eyebrow="WESTBRIDGE UNIVERSITY" title="Explore campus" description={search ? `Choose a campus to search for “${search}”.` : category ? `Choose a campus to browse ${category.toLowerCase()} facilities.` : "Choose a campus to open its published map and location directory."} />
+        <PageTitle eyebrow="REVA UNIVERSITY" title="Explore campus" description={search ? `Choose a campus to search for “${search}”.` : category ? `Choose a campus to browse ${category.toLowerCase()} facilities.` : "Choose a campus to open its published map and location directory."} />
         {isLoading && <LoadingState label="Loading campuses…" />}
         {error && <ErrorState error={error} />}
         {!isLoading && !error && !campuses?.length && <EmptyState title="No public campuses yet" description="Ask a campus administrator to publish campus information." />}

@@ -19,6 +19,7 @@ import { useState, type PropsWithChildren } from "react";
 import { Link, NavLink, useParams } from "react-router-dom";
 import { useAuth } from "@/auth/AuthProvider";
 import { Button } from "@/components/ui";
+import routeIcon from "@/assets/figma/brand-route.svg";
 
 const studentItems = [
   { to: "", label: "Overview", icon: Grid2X2 },
@@ -64,11 +65,11 @@ export function WorkspaceLayout({
       <aside className={menuOpen ? "sidebar open" : "sidebar"}>
         <Link className="brand workspace-brand" to="/">
           <span className="brand-mark">
-            <Compass size={18} />
+            <img alt="" src={routeIcon} />
           </span>
           <span className="brand-copy">
             <strong>Campus Facility Finder</strong>
-            <small>WESTBRIDGE UNIVERSITY</small>
+            <small>REVA UNIVERSITY</small>
           </span>
         </Link>
         <div className="sidebar-label">{workspaceName}</div>
@@ -84,7 +85,7 @@ export function WorkspaceLayout({
               <span>{label}</span>
             </NavLink>
           ))}
-          {!isAdmin && (
+          {mode === "faculty" && (
             <NavLink to={`/app/${campusId}/faculty`}>
               <Users size={16} aria-hidden="true" />
               <span>Faculty dashboard</span>
@@ -118,7 +119,7 @@ export function WorkspaceLayout({
             {menuOpen ? <X size={18} /> : <Menu size={18} />}
           </Button>
           <div className="breadcrumbs">
-            <Link to="/">Westbridge University</Link>
+            <Link to="/">Reva University</Link>
             <span aria-hidden="true">›</span>
             <span>{activeTitle}</span>
           </div>
