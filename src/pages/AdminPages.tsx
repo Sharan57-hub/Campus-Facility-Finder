@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { QRCodeSVG } from "qrcode.react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { useParams } from "react-router-dom";
 import { Button, Card, ConfirmDialog, EmptyState, ErrorState, FormField, LoadingState, PageTitle, StatusBadge } from "@/components/ui";
 import { useAuth } from "@/auth/AuthProvider";
 import { MapCanvas } from "@/components/MapCanvas";
+import { WebsiteQrPoster } from "@/components/WebsiteQrPoster";
 import { getCampus, getMapImageUrl, listMapMarkers } from "@/services/campus";
 import { requireSupabase } from "@/lib/supabase";
 
@@ -1020,40 +1020,27 @@ export function QrManagementPage() {
     }
   }
 
+  function handlePrintPoster() {
+    window.print();
+  }
+
   return (
     <>
-      <PageTitle
-        eyebrow="REVA UNIVERSITY"
-        title="Website QR code"
-        description="Share or print this QR code so students, visitors, and staff can open Campus Facility Finder directly."
+      <div className="no-print">
+        <PageTitle
+          eyebrow="REVA UNIVERSITY"
+          title="Website QR code"
+          description="Share or print this QR poster so students, visitors, and staff can open Campus Facility Finder on their phone."
+        />
+      </div>
+      <WebsiteQrPoster
+        copied={copied}
+        onCopyUrl={() => void handleCopyUrl()}
+        onDownloadSvg={handleDownloadSvg}
+        onPrintPoster={handlePrintPoster}
+        qrContainerRef={qrContainerRef}
+        websiteUrl={websiteUrl}
       />
-      <Card className="website-qr-card">
-        <div className="website-qr-box" ref={qrContainerRef}>
-          <QRCodeSVG
-            bgColor="#FFFFFF"
-            fgColor="#242529"
-            includeMargin
-            level="M"
-            size={220}
-            title="REVA University Campus Facility Finder QR code"
-            value={websiteUrl}
-          />
-        </div>
-        <div className="website-qr-meta">
-          <p className="eyebrow">OFFICIAL WEBSITE LINK</p>
-          <h2>REVA University Campus Facility Finder</h2>
-          <p className="muted">Scan with any mobile camera to open the campus finder website.</p>
-          <a className="text-link website-qr-url" href={websiteUrl} rel="noreferrer" target="_blank">
-            {websiteUrl}
-          </a>
-          <div className="admin-choice-actions">
-            <Button onClick={handleDownloadSvg}>Download QR (SVG)</Button>
-            <Button variant="secondary" onClick={() => void handleCopyUrl()}>
-              {copied ? "Copied link" : "Copy website link"}
-            </Button>
-          </div>
-        </div>
-      </Card>
     </>
   );
 }
