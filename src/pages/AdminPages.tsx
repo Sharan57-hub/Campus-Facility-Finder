@@ -490,7 +490,7 @@ export function AdminResourcePage({ resource }: { resource: AdminResource }) {
       {rows.data?.length ? (
         <Card className="table-card">
           <div className="table-scroll">
-            <table>
+            <table className="responsive-table">
               <thead>
                 {resource === "rooms" ? (
                   <tr><th>Room No</th><th>Name</th><th>Building</th><th>Floor</th><th>Status</th><th>Actions</th></tr>
@@ -503,19 +503,19 @@ export function AdminResourcePage({ resource }: { resource: AdminResource }) {
                   <tr key={row.id}>
                     {resource === "rooms" ? (
                       <>
-                        <td><span className="room-badge">{row.code || "—"}</span></td>
-                        <td>{row.name}</td>
-                        <td>{row.buildingName ?? "—"}</td>
-                        <td>{row.floorName ?? "—"}</td>
+                        <td data-label="Room No"><span className="room-badge">{row.code || "—"}</span></td>
+                        <td data-label="Name">{row.name}</td>
+                        <td data-label="Building">{row.buildingName ?? "—"}</td>
+                        <td data-label="Floor">{row.floorName ?? "—"}</td>
                       </>
                     ) : (
                       <>
-                        <td>{row.name}</td>
-                        <td>{row.detail}</td>
+                        <td data-label="Name">{row.name}</td>
+                        <td data-label="Details">{row.detail}</td>
                       </>
                     )}
-                    <td><StatusBadge>{row.status}</StatusBadge></td>
-                    <td className="table-actions">
+                    <td data-label="Status"><StatusBadge>{row.status}</StatusBadge></td>
+                    <td className="table-actions" data-label="Actions">
                       <Button variant="secondary" onClick={() => { setSelected(row); setErrorText(""); setDialogOpen(true); }}>Edit</Button>
                       <Button variant="danger" onClick={() => { setDeleteError(""); setDeleteTarget(row); }}>Delete</Button>
                     </td>
