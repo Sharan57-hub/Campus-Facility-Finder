@@ -6,6 +6,7 @@ import { Button, Card, ConfirmDialog, EmptyState, ErrorState, FormField, Loading
 import { useAuth } from "@/auth/AuthProvider";
 import { MapCanvas } from "@/components/MapCanvas";
 import { WebsiteQrPoster } from "@/components/WebsiteQrPoster";
+import { buildWebsiteQrPosterSvg, renderPosterSvgToPngBlob } from "@/components/websiteQrPosterSvg";
 import { getCampus, getMapImageUrl, listMapMarkers } from "@/services/campus";
 import { requireSupabase } from "@/lib/supabase";
 
@@ -997,17 +998,37 @@ export function QrManagementPage() {
   const qrContainerRef = useRef<HTMLDivElement | null>(null);
   const [copied, setCopied] = useState(false);
 
-  function handleDownloadSvg() {
-    const svg = qrContainerRef.current?.querySelector("svg");
-    if (!svg) return;
-    const serialized = new XMLSerializer().serializeToString(svg);
-    const blob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
+  function triggerDownload(blob: Blob, filename: string) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "reva-campus-facility-finder-qr.svg";
+    link.download = filename;
     link.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function getThemedPosterSvgMarkup() {
+    const svg = qrContainerRef.current?.querySelector("svg");
+    if (!svg) return null;
+    return buildWebsiteQrPosterSvg(svg);
+  }
+
+  function handleDownloadSvg() {
+    const posterSvg = getThemedPosterSvgMarkup();
+    if (!posterSvg) return;
+    const blob = new Blob([posterSvg], { type: "image/svg+xml;charset=utf-8" });
+    triggerDownload(blob, "reva-campus-facility-finder-qr-poster.svg");
+  }
+
+  async function handleDownloadPng() {
+    const posterSvg = getThemedPosterSvgMarkup();
+    if (!posterSvg) return;
+    try {
+      const pngBlob = await renderPosterSvgToPngBlob(posterSvg);
+      triggerDownload(pngBlob, "reva-campus-facility-finder-qr-poster.png");
+    } catch {
+      handleDownloadSvg();
+    }
   }
 
   async function handleCopyUrl() {
@@ -1036,6 +1057,7 @@ export function QrManagementPage() {
       <WebsiteQrPoster
         copied={copied}
         onCopyUrl={() => void handleCopyUrl()}
+        onDownloadPng={() => void handleDownloadPng()}
         onDownloadSvg={handleDownloadSvg}
         onPrintPoster={handlePrintPoster}
         qrContainerRef={qrContainerRef}

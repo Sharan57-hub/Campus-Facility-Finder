@@ -5,6 +5,7 @@ import {
   Download,
   Heart,
   Home,
+  ImageDown,
   Map as MapIcon,
   MapPin,
   MessageSquare,
@@ -23,6 +24,7 @@ type WebsiteQrPosterProps = {
   qrContainerRef: RefObject<HTMLDivElement | null>;
   copied: boolean;
   onDownloadSvg: () => void;
+  onDownloadPng: () => void;
   onCopyUrl: () => void;
   onPrintPoster: () => void;
 };
@@ -164,6 +166,7 @@ export function WebsiteQrPoster({
   qrContainerRef,
   copied,
   onDownloadSvg,
+  onDownloadPng,
   onCopyUrl,
   onPrintPoster,
 }: WebsiteQrPosterProps) {
@@ -179,6 +182,9 @@ export function WebsiteQrPoster({
         <div className="admin-choice-actions">
           <Button icon={<Download size={16} />} onClick={onDownloadSvg}>
             Download QR (SVG)
+          </Button>
+          <Button icon={<ImageDown size={16} />} variant="secondary" onClick={onDownloadPng}>
+            Download poster (PNG)
           </Button>
           <Button variant="secondary" onClick={onCopyUrl}>
             {copied ? "Copied link" : "Copy website link"}
