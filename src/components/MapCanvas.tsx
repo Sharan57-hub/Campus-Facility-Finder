@@ -4,8 +4,15 @@ import { CircleMarker, ImageOverlay, MapContainer, Marker, Popup, Polyline, useM
 import type { LatLngBoundsExpression } from "leaflet";
 import type { MapMarker } from "@/types/database";
 
-type MapMarkerView = Pick<MapMarker, "id" | "x" | "y" | "label" | "marker_type">;
+type MapMarkerView = Pick<MapMarker, "id" | "x" | "y" | "label" | "marker_type"> & {
+  building_id?: string | null;
+};
 type MapRoutePoint = { id: string; x: number; y: number; label: string | null; node_type: string };
+type NetworkEdgeView = {
+  id: string;
+  from: { x: number; y: number };
+  to: { x: number; y: number };
+};
 
 const imageBounds: LatLngBoundsExpression = [[-1, 0], [0, 1]];
 const markerIcon = L.divIcon({
@@ -38,14 +45,18 @@ export function MapCanvas({
   imageUrl,
   markers,
   route = [],
+  networkEdges = [],
   onMapClick,
   onMarkerMove,
+  onSelectDestination,
 }: {
   imageUrl: string;
   markers: MapMarkerView[];
   route?: MapRoutePoint[];
+  networkEdges?: NetworkEdgeView[];
   onMapClick?: (point: { x: number; y: number }) => void;
   onMarkerMove?: (markerId: string, point: { x: number; y: number }) => void;
+  onSelectDestination?: (marker: MapMarkerView) => void;
 }) {
   const routePositions = useMemo(
     () => route.map((node) => [-node.y, node.x] as [number, number]),
@@ -64,6 +75,16 @@ export function MapCanvas({
         scrollWheelZoom
       >
         <ImageOverlay bounds={imageBounds} url={imageUrl} />
+        {networkEdges.map((edge) => (
+          <Polyline
+            key={edge.id}
+            pathOptions={{ color: "#475569", dashArray: "6 6", opacity: 0.55, weight: 2.5 }}
+            positions={[
+              [-edge.from.y, edge.from.x],
+              [-edge.to.y, edge.to.x],
+            ]}
+          />
+        ))}
         {markers.map((marker) => {
           const position: [number, number] = [-marker.y, marker.x];
           const pathOptions = {
@@ -92,12 +113,45 @@ export function MapCanvas({
             </Marker>
           ) : (
             <CircleMarker center={position} key={marker.id} pathOptions={pathOptions} radius={8}>
-              <Popup>{marker.label}</Popup>
+              <Popup>
+                <div className="map-popup-content">
+                  <strong>{marker.label}</strong>
+                  {onSelectDestination && marker.building_id && (
+                    <button
+                      className="map-popup-action"
+                      onClick={() => onSelectDestination(marker)}
+                      type="button"
+                    >
+                      Get directions to block
+                    </button>
+                  )}
+                </div>
+              </Popup>
             </CircleMarker>
           );
         })}
         {routePositions.length > 1 && (
           <Polyline positions={routePositions} pathOptions={{ color: "#E87922", weight: 5 }} />
+        )}
+        {routePositions.length > 0 && (
+          <>
+            <CircleMarker
+              center={routePositions[0]}
+              pathOptions={{ color: "#FFFFFF", fillColor: "#0B2D52", fillOpacity: 1, weight: 2.5 }}
+              radius={7}
+            >
+              <Popup>Start: {route[0]?.label ?? route[0]?.node_type}</Popup>
+            </CircleMarker>
+            {routePositions.length > 1 && (
+              <CircleMarker
+                center={routePositions[routePositions.length - 1]}
+                pathOptions={{ color: "#FFFFFF", fillColor: "#E87922", fillOpacity: 1, weight: 2.5 }}
+                radius={8}
+              >
+                <Popup>Destination: {route[route.length - 1]?.label ?? route[route.length - 1]?.node_type}</Popup>
+              </CircleMarker>
+            )}
+          </>
         )}
         <MapClickHandler onMapClick={onMapClick} />
       </MapContainer>

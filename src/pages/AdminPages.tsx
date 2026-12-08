@@ -7,6 +7,14 @@ import { useAuth } from "@/auth/AuthProvider";
 import { MapCanvas } from "@/components/MapCanvas";
 import { WebsiteQrPoster } from "@/components/WebsiteQrPoster";
 import { buildWebsiteQrPosterSvg, renderPosterSvgToPngBlob } from "@/components/websiteQrPosterSvg";
+import {
+  analyzeMapImageData,
+  loadPixelGridFromBlob,
+  loadPixelGridFromUrl,
+  type BuildingTarget,
+  type ExistingMapMarker,
+  type MapAnalysisResult,
+} from "@/features/navigation/analyzeMap";
 import { getCampus, getMapImageUrl, listMapMarkers } from "@/services/campus";
 import { requireSupabase } from "@/lib/supabase";
 
@@ -658,6 +666,13 @@ export function MapManagementPage() {
   const [bidirectional, setBidirectional] = useState(true);
   const [connectionType, setConnectionType] = useState<"walkway" | "stairs" | "elevator" | "ramp" | "door" | "other">("walkway");
   const [message, setMessage] = useState("");
+  const [analysisSummary, setAnalysisSummary] = useState<{
+    detectedBlocks: number;
+    matchedBuildings: number;
+    walkablePercent: number;
+    nodeCount: number;
+    edgeCount: number;
+  } | null>(null);
   const campus = useQuery({ queryKey: ["campus", campusId], queryFn: () => getCampus(campusId) });
   const data = useQuery({
     queryKey: ["admin-maps", campusId],
@@ -669,7 +684,7 @@ export function MapManagementPage() {
         { data: floors, error: floorError },
       ] = await Promise.all([
         client.from("campus_maps").select("*").eq("campus_id", campusId).order("created_at", { ascending: false }),
-        client.from("buildings").select("id,name").eq("campus_id", campusId).order("name"),
+        client.from("buildings").select("id,name,code").eq("campus_id", campusId).order("name"),
         client.from("floors").select("id,name,level,building_id").eq("campus_id", campusId).order("level"),
       ]);
       if (mapError) throw mapError;
@@ -693,27 +708,181 @@ export function MapManagementPage() {
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["admin-maps", campusId] });
     void queryClient.invalidateQueries({ queryKey: ["map-markers", selectedMap?.id] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-route-nodes", selectedMap?.id] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["route-graph", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["route-map", campusId] });
   };
+  async function persistAnalyzedGraph({
+    mapId,
+    targetFloorId,
+    institutionId,
+    analysis,
+    existingMarkers,
+    replaceExisting,
+  }: {
+    mapId: string;
+    targetFloorId: string | null;
+    institutionId: string;
+    analysis: MapAnalysisResult;
+    existingMarkers: ExistingMapMarker[];
+    replaceExisting: boolean;
+  }) {
+    const client = requireSupabase();
+    const markerIdByBuildingId = new Map<string, string>();
+    const existingWithIds = existingMarkers as Array<ExistingMapMarker & { id?: string }>;
+    for (const marker of existingWithIds) {
+      if (marker.building_id && marker.id && !markerIdByBuildingId.has(marker.building_id)) {
+        markerIdByBuildingId.set(marker.building_id, marker.id);
+      }
+    }
+
+    const newMarkersPayload = analysis.nodes
+      .filter((node) => node.buildingId && !markerIdByBuildingId.has(node.buildingId))
+      .map((node) => ({
+        institution_id: institutionId,
+        campus_id: campusId,
+        map_id: mapId,
+        building_id: node.buildingId,
+        floor_id: null,
+        room_id: null,
+        facility_id: null,
+        label: node.label,
+        x: node.x,
+        y: node.y,
+        marker_type: "building",
+      }));
+
+    if (newMarkersPayload.length > 0) {
+      const { data: insertedMarkers, error: markerInsertError } = await client
+        .from("map_markers")
+        .insert(newMarkersPayload)
+        .select("id,building_id");
+      if (markerInsertError) throw markerInsertError;
+      for (const item of insertedMarkers ?? []) {
+        if (item.building_id) markerIdByBuildingId.set(item.building_id, item.id);
+      }
+    }
+
+    if (replaceExisting) {
+      const { data: existingNodes, error: existingNodesError } = await client
+        .from("route_nodes")
+        .select("id")
+        .eq("map_id", mapId);
+      if (existingNodesError) throw existingNodesError;
+      const existingIds = (existingNodes ?? []).map((item) => item.id);
+      if (existingIds.length > 0) {
+        const { error: deleteFromEdgesError } = await client
+          .from("route_edges")
+          .delete()
+          .in("from_node_id", existingIds);
+        if (deleteFromEdgesError) throw deleteFromEdgesError;
+        const { error: deleteToEdgesError } = await client
+          .from("route_edges")
+          .delete()
+          .in("to_node_id", existingIds);
+        if (deleteToEdgesError) throw deleteToEdgesError;
+        const { error: deleteNodesError } = await client
+          .from("route_nodes")
+          .delete()
+          .eq("map_id", mapId);
+        if (deleteNodesError) throw deleteNodesError;
+      }
+    }
+
+    const floorBuildingId = targetFloorId
+      ? data.data?.floors.find((floor) => floor.id === targetFloorId)?.building_id ?? null
+      : null;
+
+    const nodesPayload = analysis.nodes.map((node) => ({
+      institution_id: institutionId,
+      campus_id: campusId,
+      map_id: mapId,
+      building_id: node.buildingId ?? floorBuildingId,
+      floor_id: targetFloorId,
+      marker_id: node.buildingId ? markerIdByBuildingId.get(node.buildingId) ?? null : null,
+      label: node.label,
+      node_type: node.nodeType,
+      x: node.x,
+      y: node.y,
+    }));
+
+    let insertedNodeCount = 0;
+    let insertedEdgeCount = 0;
+
+    if (nodesPayload.length > 0) {
+      const { data: insertedNodes, error: nodeInsertError } = await client
+        .from("route_nodes")
+        .insert(nodesPayload)
+        .select("id");
+      if (nodeInsertError) throw nodeInsertError;
+
+      const nodeIdByKey = new Map<string, string>();
+      analysis.nodes.forEach((node, index) => {
+        const created = insertedNodes?.[index];
+        if (created?.id) nodeIdByKey.set(node.key, created.id);
+      });
+      insertedNodeCount = insertedNodes?.length ?? 0;
+
+      const edgesPayload = analysis.edges
+        .map((edge) => {
+          const fromId = nodeIdByKey.get(edge.fromKey);
+          const toId = nodeIdByKey.get(edge.toKey);
+          if (!fromId || !toId || fromId === toId) return null;
+          return {
+            institution_id: institutionId,
+            campus_id: campusId,
+            from_node_id: fromId,
+            to_node_id: toId,
+            distance_m: edge.distanceM,
+            is_accessible: true,
+            connection_type: "walkway" as const,
+            is_bidirectional: true,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => Boolean(item));
+
+      if (edgesPayload.length > 0) {
+        const { error: edgeInsertError } = await client.from("route_edges").insert(edgesPayload);
+        if (edgeInsertError) throw edgeInsertError;
+        insertedEdgeCount = edgesPayload.length;
+      }
+    }
+
+    return {
+      detectedBlocks: analysis.detectedBlocks.length,
+      matchedBuildings: analysis.matchedBuildingCount,
+      walkablePercent: Math.round(analysis.walkableRatio * 100),
+      nodeCount: insertedNodeCount,
+      edgeCount: insertedEdgeCount,
+    };
+  }
+
   const upload = useMutation({
     mutationFn: async (file: File) => {
       if (!campus.data) throw new Error("Campus details are unavailable.");
       if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) throw new Error("Upload a PNG, JPEG, or WebP map image.");
       if (file.size > 10 * 1024 * 1024) throw new Error("Map images must be 10 MB or smaller.");
       if (mapType === "floor" && !floorId) throw new Error("Choose a floor before uploading an indoor map.");
-      const dimensions = await readImageDimensions(file);
+
+      const analyzedGrid = await loadPixelGridFromBlob(file).catch(async () => {
+        const dims = await readImageDimensions(file);
+        return { grid: null, width: dims.width, height: dims.height };
+      });
       const path = `${campus.data.institution_id}/${campusId}/${crypto.randomUUID()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
       const client = requireSupabase();
       const { error: uploadError } = await client.storage.from("campus-maps").upload(path, file, { contentType: file.type, upsert: false });
       if (uploadError) throw uploadError;
+      const targetFloorId = mapType === "floor" ? floorId : null;
       const { data: map, error } = await client.from("campus_maps").insert({
         institution_id: campus.data.institution_id,
         campus_id: campusId,
-        floor_id: mapType === "floor" ? floorId : null,
+        floor_id: targetFloorId,
         name: file.name,
         map_type: mapType,
         image_path: path,
-        image_width: dimensions.width,
-        image_height: dimensions.height,
+        image_width: analyzedGrid.width,
+        image_height: analyzedGrid.height,
         is_public: false,
         is_published: false,
       }).select("id").single();
@@ -722,10 +891,78 @@ export function MapManagementPage() {
         if (cleanupError) throw new Error(`${error.message}; uploaded file cleanup failed: ${cleanupError.message}`);
         throw error;
       }
-      return map.id;
+
+      let summary: {
+        detectedBlocks: number;
+        matchedBuildings: number;
+        walkablePercent: number;
+        nodeCount: number;
+        edgeCount: number;
+      } | null = null;
+
+      if (analyzedGrid.grid) {
+        const campusBuildings: BuildingTarget[] = (data.data?.buildings ?? []).filter(
+          (building) =>
+            !targetFloorId ||
+            data.data?.floors.some((floor) => floor.id === targetFloorId && floor.building_id === building.id),
+        );
+        const analysis = analyzeMapImageData(analyzedGrid.grid, { buildings: campusBuildings });
+        summary = await persistAnalyzedGraph({
+          mapId: map.id,
+          targetFloorId,
+          institutionId: campus.data.institution_id,
+          analysis,
+          existingMarkers: [],
+          replaceExisting: false,
+        });
+      }
+
+      return { mapId: map.id, summary };
     },
-    onSuccess: (mapId) => { setSelectedMapId(mapId); setMessage("Map uploaded as a draft."); refresh(); },
+    onSuccess: ({ mapId, summary }) => {
+      setSelectedMapId(mapId);
+      setAnalysisSummary(summary);
+      setMessage(
+        summary
+          ? `Map uploaded and analyzed: detected ${summary.detectedBlocks} block regions, mapped ${summary.matchedBuildings} buildings, and generated ${summary.edgeCount} walking route connections.`
+          : "Map uploaded as a draft.",
+      );
+      refresh();
+    },
     onError: (error) => setMessage(`Could not upload map: ${error instanceof Error ? error.message : "unexpected upload error."}`),
+  });
+  const analyzeSelectedMap = useMutation({
+    mutationFn: async () => {
+      if (!selectedMap || !image.data || !campus.data) {
+        throw new Error("Select an uploaded map with an available image first.");
+      }
+      const { grid } = await loadPixelGridFromUrl(image.data);
+      const campusBuildings: BuildingTarget[] = (data.data?.buildings ?? []).filter(
+        (building) =>
+          !selectedMap.floor_id ||
+          data.data?.floors.some((floor) => floor.id === selectedMap.floor_id && floor.building_id === building.id),
+      );
+      const analysis = analyzeMapImageData(grid, {
+        buildings: campusBuildings,
+        existingMarkers: markers.data ?? [],
+      });
+      return persistAnalyzedGraph({
+        mapId: selectedMap.id,
+        targetFloorId: selectedMap.floor_id,
+        institutionId: campus.data.institution_id,
+        analysis,
+        existingMarkers: markers.data ?? [],
+        replaceExisting: true,
+      });
+    },
+    onSuccess: (summary) => {
+      setAnalysisSummary(summary);
+      setMessage(
+        `Map analyzed: detected ${summary.detectedBlocks} block regions, mapped ${summary.matchedBuildings} buildings, and built ${summary.edgeCount} walking route connections.`,
+      );
+      refresh();
+    },
+    onError: (error) => setMessage(`Could not analyze map: ${error instanceof Error ? error.message : "unexpected analysis error."}`),
   });
   const publish = useMutation({
     mutationFn: async () => {
@@ -744,7 +981,7 @@ export function MapManagementPage() {
         campus_id: campusId,
         map_id: selectedMap.id,
         building_id: buildingId,
-        floor_id: selectedMap.floor_id,
+        floor_id: null,
         room_id: null,
         facility_id: null,
         label: data.data?.buildings.find((item) => item.id === buildingId)?.name ?? "Building",
@@ -870,6 +1107,22 @@ export function MapManagementPage() {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] }),
     onError: (error) => setMessage(error instanceof Error ? error.message : "Could not remove navigation connection."),
   });
+  const removeRouteNode = useMutation({
+    mutationFn: async (nodeId: string) => {
+      const client = requireSupabase();
+      const { error: edgeFromError } = await client.from("route_edges").delete().eq("from_node_id", nodeId).eq("campus_id", campusId);
+      if (edgeFromError) throw edgeFromError;
+      const { error: edgeToError } = await client.from("route_edges").delete().eq("to_node_id", nodeId).eq("campus_id", campusId);
+      if (edgeToError) throw edgeToError;
+      const { error } = await client.from("route_nodes").delete().eq("id", nodeId).eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["admin-route-nodes", selectedMap?.id] });
+      void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] });
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not remove navigation node."),
+  });
   const displayMarkers = [
     ...(markers.data ?? []),
     ...(routeNodes.data ?? []).map((node) => ({
@@ -882,6 +1135,15 @@ export function MapManagementPage() {
   ];
   const currentNodeIds = new Set((routeNodes.data ?? []).map((node) => node.id));
   const currentEdges = routeEdges.data?.filter((edge) => currentNodeIds.has(edge.from_node_id) && currentNodeIds.has(edge.to_node_id)) ?? [];
+  const nodePositionById = new Map((routeNodes.data ?? []).map((node) => [node.id, node]));
+  const networkEdges = currentEdges
+    .map((edge) => {
+      const from = nodePositionById.get(edge.from_node_id);
+      const to = nodePositionById.get(edge.to_node_id);
+      if (!from || !to) return null;
+      return { id: edge.id, from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } };
+    })
+    .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
   if (data.isLoading || campus.isLoading) return <LoadingState />;
   if (data.error || campus.error || routeNodes.error || routeEdges.error) return <ErrorState error={data.error ?? campus.error ?? routeNodes.error ?? routeEdges.error} />;
@@ -911,7 +1173,16 @@ export function MapManagementPage() {
             event.currentTarget.value = "";
           }} />
         </FormField>
-        {upload.isPending && <LoadingState label="Uploading map…" />}
+        {upload.isPending && <LoadingState label="Uploading and analyzing map…" />}
+        {analyzeSelectedMap.isPending && <LoadingState label="Analyzing map blocks and building walking routes…" />}
+        {analysisSummary && (
+          <div className="review-details" role="status">
+            <p><strong>Map analysis summary</strong></p>
+            <p>
+              Walkable pathways: {analysisSummary.walkablePercent}% · Detected block regions: {analysisSummary.detectedBlocks} · Mapped buildings: {analysisSummary.matchedBuildings} · Route nodes: {analysisSummary.nodeCount} · Walking connections: {analysisSummary.edgeCount}
+            </p>
+          </div>
+        )}
         {data.data?.maps.length ? (
           <>
             <FormField label="Campus map">
@@ -919,7 +1190,13 @@ export function MapManagementPage() {
                 {data.data.maps.map((map) => <option key={map.id} value={map.id}>{map.name} · {map.map_type === "floor" ? "Floor plan" : "Outdoor"} · {map.is_published ? "Published" : "Draft"}</option>)}
               </select>
             </FormField>
-            <div className="form-actions"><StatusBadge>{selectedMap?.is_published ? "Published" : "Draft"}</StatusBadge><Button disabled={!selectedMap?.image_path || publish.isPending} onClick={() => publish.mutate()}>Publish map</Button></div>
+            <div className="form-actions">
+              <StatusBadge>{selectedMap?.is_published ? "Published" : "Draft"}</StatusBadge>
+              <Button disabled={!image.data || analyzeSelectedMap.isPending} variant="secondary" onClick={() => analyzeSelectedMap.mutate()}>
+                Analyze map &amp; build routes
+              </Button>
+              <Button disabled={!selectedMap?.image_path || publish.isPending} onClick={() => publish.mutate()}>Publish map</Button>
+            </div>
             {image.isLoading && <LoadingState label="Loading map preview…" />}
             {image.error && <ErrorState error={image.error} />}
             <div className="form-actions">
@@ -948,6 +1225,7 @@ export function MapManagementPage() {
               <MapCanvas
                 imageUrl={image.data}
                 markers={displayMarkers}
+                networkEdges={networkEdges}
                 onMapClick={(point) => placementMode === "building" ? addMarker.mutate(point) : addRouteNode.mutate(point)}
                 onMarkerMove={(id, point) => id.startsWith("route:")
                   ? moveRouteNode.mutate({ nodeId: id.slice(6), point })
@@ -958,7 +1236,7 @@ export function MapManagementPage() {
             <div className="marker-list"><h2>Markers</h2>{markers.error && <ErrorState error={markers.error} />}{markers.data?.map((marker) => <div className="list-row" key={marker.id}><span>{marker.label} · {Math.round(marker.x * 100)}%, {Math.round(marker.y * 100)}%</span><Button variant="danger" onClick={() => removeMarker.mutate(marker.id)}>Remove</Button></div>)}</div>
             <div className="marker-list">
               <h2>Walking route nodes</h2>
-              {routeNodes.data?.map((node) => <div className="list-row" key={node.id}><span>{node.label ?? node.node_type} · {node.node_type}</span></div>)}
+              {routeNodes.data?.map((node) => <div className="list-row" key={node.id}><span>{node.label ?? node.node_type} · {node.node_type}</span><Button disabled={removeRouteNode.isPending} variant="danger" onClick={() => removeRouteNode.mutate(node.id)}>Remove</Button></div>)}
               {!routeNodes.data?.length && <p className="muted">No route nodes have been placed on this map yet.</p>}
             </div>
             <section className="marker-list">
