@@ -8,6 +8,7 @@ import { MapCanvas } from "@/components/MapCanvas";
 import { WebsiteQrPoster } from "@/components/WebsiteQrPoster";
 import { buildWebsiteQrPosterSvg, renderPosterSvgToPngBlob } from "@/components/websiteQrPosterSvg";
 import { getCampus, getMapImageUrl, listMapMarkers } from "@/services/campus";
+import { generateFloorSpecs } from "@/lib/floors";
 import { formatMapTimestamp, getLatestMapTimestamp, mergeMapDisplayMarkers } from "@/lib/mapDetails";
 import { requireSupabase } from "@/lib/supabase";
 
@@ -23,6 +24,7 @@ type AdminRecord = {
   buildingName?: string;
   floorId?: string;
   floorName?: string;
+  level?: number;
   category?: string;
   role?: "student" | "faculty" | "campus_admin";
   userId?: string;
@@ -74,7 +76,7 @@ async function loadAdminRecords(resource: AdminResource, campusId: string): Prom
       return data.map((item) => ({ id: item.id, name: item.name, detail: item.code ?? item.address ?? "", code: item.code ?? "", description: item.description ?? "", status: "Active" }));
     }
     case "floors": {
-      const { data, error } = await client.from("floors").select("id,name,building_id").eq("campus_id", campusId).order("level");
+      const { data, error } = await client.from("floors").select("id,name,level,building_id").eq("campus_id", campusId).order("level");
       if (error) throw error;
       const buildingIds = [...new Set(data.map((item) => item.building_id))];
       const buildings = buildingIds.length
@@ -82,7 +84,15 @@ async function loadAdminRecords(resource: AdminResource, campusId: string): Prom
         : { data: [], error: null };
       if (buildings.error) throw buildings.error;
       const names = new Map((buildings.data ?? []).map((item) => [item.id, item.name]));
-      return data.map((item) => ({ id: item.id, name: item.name, detail: names.get(item.building_id) ?? "Building", buildingId: item.building_id, status: "Active" }));
+      return data.map((item) => ({
+        id: item.id,
+        name: item.name,
+        detail: `${names.get(item.building_id) ?? "Building"} · Level ${item.level}`,
+        buildingId: item.building_id,
+        buildingName: names.get(item.building_id) ?? "Building",
+        level: item.level,
+        status: "Active",
+      }));
     }
     case "facilities": {
       const { data, error } = await client.from("facilities").select("id,name,category,availability,description,building_id,floor_id").eq("campus_id", campusId).order("name");
@@ -480,6 +490,14 @@ export function AdminResourcePage({ resource }: { resource: AdminResource }) {
     },
     onError: (error) => setDeleteError(extractErrorMessage(error, "The record could not be deleted.")),
   });
+  if (resource === "floors") {
+    return (
+      <FloorsManagementView
+        campusId={campusId}
+        onInvalidate={invalidateCampusQueries}
+      />
+    );
+  }
   return (
     <>
       <PageTitle title={resourceTitles[resource]} description={`Manage ${resourceTitles[resource].toLowerCase()} for this campus.`} actions={
@@ -535,9 +553,7 @@ export function AdminResourcePage({ resource }: { resource: AdminResource }) {
           message={
             resource === "buildings"
               ? "Deleting this block will also remove its floors, rooms, facilities, and related map markers."
-              : resource === "floors"
-                ? "Deleting this floor will also remove its rooms, facilities, and floor map markers."
-                : "Are you sure you want to remove this record?"
+              : "Are you sure you want to remove this record?"
           }
           confirmLabel="Delete"
           busy={remove.isPending}
@@ -633,12 +649,317 @@ function AdminRecordDialog({
             {(resource === "floors" || resource === "rooms" || resource === "facilities") && <FormField label="Building"><select name="buildingId" required value={selectedBuildingId} onChange={(event) => setSelectedBuildingId(event.target.value)}><option value="">Select a building</option>{buildings.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
             {resource === "rooms" && <FormField label="Floor"><select defaultValue={record?.floorId ?? ""} name="floorId" required><option value="">Select a floor</option>{visibleFloors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
             {resource === "facilities" && <FormField label="Floor (optional)"><select defaultValue={record?.floorId ?? ""} name="floorId"><option value="">No floor</option>{visibleFloors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
-            <FormField label="Description"><textarea defaultValue={record?.description ?? ""} name="description" rows={3} /></FormField>
+            {resource !== "floors" && <FormField label="Description"><textarea defaultValue={record?.description ?? ""} name="description" rows={3} /></FormField>}
           </>}
           <Button disabled={busy || Boolean(dataError)} type="submit">{busy ? "Saving…" : "Save"}</Button>
         </form>
       </section>
     </div>
+  );
+}
+
+function FloorsManagementView({
+  campusId,
+  onInvalidate,
+}: {
+  campusId: string;
+  onInvalidate: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [selectedBuildingId, setSelectedBuildingId] = useState("");
+  const [floorCountInput, setFloorCountInput] = useState("3");
+  const [includeGroundFloor, setIncludeGroundFloor] = useState(true);
+  const [filterBuildingId, setFilterBuildingId] = useState("all");
+  const [statusMessage, setStatusMessage] = useState("");
+  const [errorText, setErrorText] = useState("");
+  const [editFloor, setEditFloor] = useState<AdminRecord | null>(null);
+  const [editError, setEditError] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<AdminRecord | null>(null);
+  const [deleteError, setDeleteError] = useState("");
+
+  const buildingsQuery = useQuery({
+    queryKey: ["admin-records", "buildings", campusId],
+    queryFn: () => loadAdminRecords("buildings", campusId),
+    enabled: Boolean(campusId),
+  });
+
+  const floorsQuery = useQuery({
+    queryKey: ["admin-records", "floors", campusId],
+    queryFn: () => loadAdminRecords("floors", campusId),
+    enabled: Boolean(campusId),
+  });
+
+  const buildings = buildingsQuery.data ?? [];
+  const allFloors = floorsQuery.data ?? [];
+  const activeBuildingId =
+    selectedBuildingId && buildings.some((b) => b.id === selectedBuildingId)
+      ? selectedBuildingId
+      : (buildings[0]?.id ?? "");
+
+  const buildingFloors = allFloors.filter((item) => item.buildingId === activeBuildingId);
+  const hasGroundFloor = buildingFloors.some((item) => item.level === 0);
+  const parsedCount = Number.parseInt(floorCountInput, 10);
+  const safeCount = Number.isFinite(parsedCount) && parsedCount > 0 ? Math.min(50, parsedCount) : 0;
+
+  const previewFloors = activeBuildingId && safeCount > 0
+    ? generateFloorSpecs({
+        count: safeCount,
+        includeGroundFloor: hasGroundFloor ? false : includeGroundFloor,
+        existingLevels: buildingFloors.flatMap((item) => (typeof item.level === "number" ? [item.level] : [])),
+        existingNames: buildingFloors.map((item) => item.name),
+      })
+    : [];
+
+  const refreshAll = () => {
+    void queryClient.invalidateQueries({ queryKey: ["admin-records", "floors", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-records", "buildings", campusId] });
+    onInvalidate();
+  };
+
+  const batchAddFloors = useMutation({
+    mutationFn: async () => {
+      if (!activeBuildingId) throw new Error("Select a building first.");
+      if (safeCount <= 0 || previewFloors.length === 0) {
+        throw new Error("Enter a valid number of floors (1 to 50).");
+      }
+      const client = requireSupabase();
+      const { data: campus, error: campusError } = await client
+        .from("campuses")
+        .select("institution_id")
+        .eq("id", campusId)
+        .single();
+      if (campusError) throw campusError;
+
+      const payload = previewFloors.map((floor) => ({
+        institution_id: campus.institution_id,
+        campus_id: campusId,
+        building_id: activeBuildingId,
+        name: floor.name,
+        level: floor.level,
+        map_id: null,
+      }));
+      const { error } = await client.from("floors").insert(payload);
+      if (error) throw error;
+      return payload.length;
+    },
+    onSuccess: (createdCount) => {
+      setErrorText("");
+      setStatusMessage(`Added ${createdCount} floor${createdCount === 1 ? "" : "s"} successfully.`);
+      refreshAll();
+    },
+    onError: (err) => {
+      setStatusMessage("");
+      setErrorText(extractErrorMessage(err, "Could not add floors."));
+    },
+  });
+
+  const saveEdit = useMutation({
+    mutationFn: (values: AdminValues) => saveAdminRecord("floors", campusId, values, editFloor?.id),
+    onSuccess: () => {
+      setEditFloor(null);
+      setEditError("");
+      setStatusMessage("Floor updated.");
+      refreshAll();
+    },
+    onError: (err) => setEditError(extractErrorMessage(err, "Could not update floor.")),
+  });
+
+  const removeFloor = useMutation({
+    mutationFn: (row: AdminRecord) => deleteAdminRecord("floors", campusId, row.id),
+    onSuccess: () => {
+      setDeleteTarget(null);
+      setDeleteError("");
+      setStatusMessage("Floor deleted.");
+      refreshAll();
+    },
+    onError: (err) => setDeleteError(extractErrorMessage(err, "Could not delete floor.")),
+  });
+
+  const filteredRows = (
+    filterBuildingId === "all"
+      ? allFloors
+      : allFloors.filter((item) => item.buildingId === filterBuildingId)
+  ).slice().sort((a, b) => {
+    const bCompare = (a.buildingName ?? "").localeCompare(b.buildingName ?? "");
+    if (bCompare !== 0) return bCompare;
+    return (a.level ?? 0) - (b.level ?? 0);
+  });
+
+  return (
+    <>
+      <PageTitle
+        title="Floors"
+        description="Select a building and enter how many floors to create for it."
+        actions={<Button to={`/admin/${campusId}/buildings`} variant="secondary">Manage buildings</Button>}
+      />
+      {statusMessage && <p className="alert alert-success" role="status">{statusMessage}</p>}
+      {errorText && <ErrorState error={errorText} />}
+      {(buildingsQuery.error || floorsQuery.error) && (
+        <ErrorState error={buildingsQuery.error ?? floorsQuery.error} />
+      )}
+
+      <Card className="form-stack">
+        <h2>Add floors to a building</h2>
+        {buildingsQuery.isLoading ? (
+          <LoadingState label="Loading buildings…" />
+        ) : !buildings.length ? (
+          <EmptyState
+            title="No buildings added yet"
+            description="Add a building first, then select it here and enter how many floors it has."
+            action={<Button to={`/admin/${campusId}/buildings`}>Add building</Button>}
+          />
+        ) : (
+          <form
+            className="form-stack"
+            onSubmit={(event) => {
+              event.preventDefault();
+              batchAddFloors.mutate();
+            }}
+          >
+            <div className="route-form">
+              <FormField label="Select building">
+                <select
+                  onChange={(event) => {
+                    setSelectedBuildingId(event.target.value);
+                    setErrorText("");
+                  }}
+                  required
+                  value={activeBuildingId}
+                >
+                  {buildings.map((building) => {
+                    const count = allFloors.filter((f) => f.buildingId === building.id).length;
+                    return (
+                      <option key={building.id} value={building.id}>
+                        {building.name}{building.code ? ` (${building.code})` : ""} — {count} {count === 1 ? "floor" : "floors"}
+                      </option>
+                    );
+                  })}
+                </select>
+              </FormField>
+
+              <FormField label={buildingFloors.length ? "Number of floors to add" : "Number of floors"}>
+                <input
+                  max={50}
+                  min={1}
+                  onChange={(event) => setFloorCountInput(event.target.value)}
+                  required
+                  type="number"
+                  value={floorCountInput}
+                />
+              </FormField>
+
+              {!hasGroundFloor ? (
+                <label className="checkbox-field">
+                  <input
+                    checked={includeGroundFloor}
+                    onChange={(event) => setIncludeGroundFloor(event.target.checked)}
+                    type="checkbox"
+                  />
+                  Include Ground Floor (Level 0)
+                </label>
+              ) : (
+                <p className="form-note">
+                  Appending after {buildingFloors.length} existing floor{buildingFloors.length === 1 ? "" : "s"}.
+                </p>
+              )}
+
+              <Button disabled={batchAddFloors.isPending || previewFloors.length === 0} type="submit">
+                {batchAddFloors.isPending
+                  ? "Adding floors…"
+                  : `Add ${previewFloors.length || ""} floor${previewFloors.length === 1 ? "" : "s"}`}
+              </Button>
+            </div>
+
+            {previewFloors.length > 0 && (
+              <div className="quick-landmarks">
+                <span className="eyebrow">Floors to be created</span>
+                <div className="meta-chips">
+                  {previewFloors.map((floor) => (
+                    <span className="meta-chip" key={floor.level}>
+                      Level {floor.level}: {floor.name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </form>
+        )}
+      </Card>
+
+      {floorsQuery.isLoading && <LoadingState label="Loading floors…" />}
+      {!floorsQuery.isLoading && allFloors.length === 0 && (
+        <EmptyState
+          title="No floors yet"
+          description="Select a building above and enter the number of floors to create them."
+        />
+      )}
+
+      {allFloors.length > 0 && (
+        <Card className="table-card">
+          <div className="section-heading compact" style={{ padding: "16px 16px 0" }}>
+            <h2>Building floors ({filteredRows.length})</h2>
+            <select
+              aria-label="Filter floors by building"
+              className="compact-select"
+              onChange={(event) => setFilterBuildingId(event.target.value)}
+              value={filterBuildingId}
+            >
+              <option value="all">All buildings</option>
+              {buildings.map((building) => (
+                <option key={building.id} value={building.id}>
+                  {building.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="table-scroll">
+            <table className="responsive-table">
+              <thead>
+                <tr><th>Building</th><th>Level</th><th>Floor name</th><th>Status</th><th>Actions</th></tr>
+              </thead>
+              <tbody>
+                {filteredRows.map((row) => (
+                  <tr key={row.id}>
+                    <td data-label="Building">{row.buildingName ?? "—"}</td>
+                    <td data-label="Level"><span className="room-badge">Level {row.level ?? 0}</span></td>
+                    <td data-label="Floor name">{row.name}</td>
+                    <td data-label="Status"><StatusBadge>{row.status}</StatusBadge></td>
+                    <td className="table-actions" data-label="Actions">
+                      <Button variant="secondary" onClick={() => { setEditFloor(row); setEditError(""); }}>Edit</Button>
+                      <Button variant="danger" onClick={() => { setDeleteError(""); setDeleteTarget(row); }}>Delete</Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {editFloor && (
+        <AdminRecordDialog
+          busy={saveEdit.isPending}
+          campusId={campusId}
+          errorText={editError}
+          onClose={() => { setEditFloor(null); setEditError(""); }}
+          onSave={(values) => saveEdit.mutate(values)}
+          record={editFloor}
+          resource="floors"
+        />
+      )}
+
+      {deleteTarget && (
+        <ConfirmDialog
+          busy={removeFloor.isPending}
+          confirmLabel="Delete"
+          errorText={deleteError}
+          message="Deleting this floor will also remove its rooms, facilities, and floor map markers."
+          onCancel={() => { setDeleteTarget(null); setDeleteError(""); }}
+          onConfirm={() => removeFloor.mutate(deleteTarget)}
+          title={`Delete ${deleteTarget.name}?`}
+        />
+      )}
+    </>
   );
 }
 
