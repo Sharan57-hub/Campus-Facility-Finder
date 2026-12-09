@@ -346,6 +346,18 @@ tr:nth-child(even) td { background: #FAFAFA; }
 .map-popup-content { display: grid; gap: 6px; }
 .map-popup-action { border: 0; border-radius: 6px; padding: 5px 9px; background: var(--brand); color: var(--white); font-size: .75rem; font-weight: 600; cursor: pointer; }
 .map-popup-action:hover { background: var(--brand-hover); }
+.map-popup-danger { background: #DC2626; }
+.map-popup-danger:hover { background: #B91C1C; }
+.simple-map-stack { display: grid; gap: 16px; }
+.simple-map-upload-row,
+.simple-map-select-row,
+.simple-node-toolbar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  align-items: end;
+  gap: 12px;
+}
+.simple-map-hint { margin: 0; font-size: .86rem; }
 .map-frame { position: relative; width: 100%; height: clamp(460px, 70vh, 800px); overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--canvas); }
 .map-frame-tall { height: clamp(560px, 80vh, 920px); }
 .map-frame-expanded { position: fixed; inset: 12px; z-index: 900; width: auto; height: calc(100dvh - 24px); max-height: none; box-shadow: 0 24px 60px rgb(25 26 30 / 36%); }
@@ -1109,6 +1121,7 @@ tr:nth-child(even) td { background: #FAFAFA; }
   .card-actions .button { flex: 1 1 calc(50% - 4px); min-height: 40px; }
   .admin-choice-actions .button { flex: 1 1 auto; }
   .route-form { grid-template-columns: 1fr; }
+  .simple-map-upload-row, .simple-map-select-row, .simple-node-toolbar { grid-template-columns: 1fr; }
   .map-frame { height: 60vh; min-height: 360px; }
   .map-frame-tall { height: 64vh; min-height: 400px; }
   .modal-backdrop { padding: 12px; align-items: end; }

@@ -645,22 +645,13 @@ export function MapManagementPage() {
   const { campusId = "" } = useParams();
   const queryClient = useQueryClient();
   const [selectedMapId, setSelectedMapId] = useState("");
-  const [buildingId, setBuildingId] = useState("");
   const [mapType, setMapType] = useState<"outdoor" | "floor">("outdoor");
   const [floorId, setFloorId] = useState("");
-  const [placementMode, setPlacementMode] = useState<"building" | "route">("building");
   const [routeNodeType, setRouteNodeType] = useState<"entrance" | "junction" | "room" | "elevator" | "stairs" | "other">("entrance");
   const [routeNodeLabel, setRouteNodeLabel] = useState("");
-  const [fromNodeId, setFromNodeId] = useState("");
-  const [toNodeId, setToNodeId] = useState("");
-  const [distance, setDistance] = useState("10");
-  const [accessible, setAccessible] = useState(true);
-  const [bidirectional, setBidirectional] = useState(true);
-  const [connectionType, setConnectionType] = useState<"walkway" | "stairs" | "elevator" | "ramp" | "door" | "other">("walkway");
   const [message, setMessage] = useState("");
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleteError, setDeleteError] = useState("");
-  const [publishOnUpload, setPublishOnUpload] = useState(true);
   const campus = useQuery({ queryKey: ["campus", campusId], queryFn: () => getCampus(campusId) });
   const data = useQuery({
     queryKey: ["admin-maps", campusId],
@@ -668,17 +659,14 @@ export function MapManagementPage() {
       const client = requireSupabase();
       const [
         { data: maps, error: mapError },
-        { data: buildings, error: buildingError },
         { data: floors, error: floorError },
       ] = await Promise.all([
         client.from("campus_maps").select("*").eq("campus_id", campusId).order("created_at", { ascending: false }),
-        client.from("buildings").select("id,name,code").eq("campus_id", campusId).order("name"),
         client.from("floors").select("id,name,level,building_id").eq("campus_id", campusId).order("level"),
       ]);
       if (mapError) throw mapError;
-      if (buildingError) throw buildingError;
       if (floorError) throw floorError;
-      return { maps, buildings, floors };
+      return { maps, floors };
     },
     enabled: Boolean(campusId),
   });
@@ -691,6 +679,16 @@ export function MapManagementPage() {
   const markers = useQuery({
     queryKey: ["map-markers", selectedMap?.id],
     queryFn: () => listMapMarkers(selectedMap!.id),
+    enabled: Boolean(selectedMap?.id),
+  });
+  const routeNodes = useQuery({
+    queryKey: ["admin-route-nodes", selectedMap?.id],
+    queryFn: async () => {
+      const { data: rows, error } = await requireSupabase().from("route_nodes").select("*")
+        .eq("map_id", selectedMap!.id).order("created_at");
+      if (error) throw error;
+      return rows;
+    },
     enabled: Boolean(selectedMap?.id),
   });
   const refresh = () => {
@@ -733,48 +731,16 @@ export function MapManagementPage() {
         throw error;
       }
 
-      let publishedNow = false;
-      if (publishOnUpload) {
-        const { error: publishError } = await client.rpc("publish_campus_map", { target_map_id: map.id });
-        if (publishError) throw publishError;
-        publishedNow = true;
-      }
-
-      return { mapId: map.id, publishedNow };
+      const { error: publishError } = await client.rpc("publish_campus_map", { target_map_id: map.id });
+      if (publishError) throw publishError;
+      return map.id;
     },
-    onSuccess: ({ mapId, publishedNow }) => {
+    onSuccess: (mapId) => {
       setSelectedMapId(mapId);
-      setMessage(
-        publishedNow
-          ? "Map uploaded and published for students & visitors."
-          : "Map uploaded as a draft.",
-      );
+      setMessage("Map uploaded and published. Click anywhere on the map to add nodes.");
       refresh();
     },
     onError: (error) => setMessage(`Could not upload map: ${error instanceof Error ? error.message : "unexpected upload error."}`),
-  });
-  const clearMapRoutes = useMutation({
-    mutationFn: async () => {
-      if (!selectedMap) return;
-      const client = requireSupabase();
-      const { data: nodesToDelete, error: fetchError } = await client
-        .from("route_nodes")
-        .select("id")
-        .eq("map_id", selectedMap.id);
-      if (fetchError) throw fetchError;
-      const ids = (nodesToDelete ?? []).map((n) => n.id);
-      if (ids.length > 0) {
-        await client.from("route_edges").delete().in("from_node_id", ids);
-        await client.from("route_edges").delete().in("to_node_id", ids);
-        const { error: delError } = await client.from("route_nodes").delete().eq("map_id", selectedMap.id);
-        if (delError) throw delError;
-      }
-    },
-    onSuccess: () => {
-      setMessage("Cleared route nodes from this map.");
-      refresh();
-    },
-    onError: (err) => setMessage(err instanceof Error ? err.message : "Could not clear routes."),
   });
   const publish = useMutation({
     mutationFn: async () => {
@@ -831,69 +797,10 @@ export function MapManagementPage() {
     },
     onError: (err) => setDeleteError(err instanceof Error ? err.message : "Could not delete map."),
   });
-  const addMarker = useMutation({
+  const addNode = useMutation({
     mutationFn: async (point: { x: number; y: number }) => {
-      if (!selectedMap || !buildingId || !campus.data) throw new Error("Select a map and building before placing a marker.");
-      const { error } = await requireSupabase().from("map_markers").insert({
-        institution_id: campus.data.institution_id,
-        campus_id: campusId,
-        map_id: selectedMap.id,
-        building_id: buildingId,
-        floor_id: null,
-        room_id: null,
-        facility_id: null,
-        label: data.data?.buildings.find((item) => item.id === buildingId)?.name ?? "Building",
-        x: Math.max(0, Math.min(1, point.x)),
-        y: Math.max(0, Math.min(1, point.y)),
-        marker_type: "building",
-      });
-      if (error) throw error;
-    },
-    onSuccess: () => { setMessage("Marker saved."); refresh(); },
-    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not save marker."),
-  });
-  const moveMarker = useMutation({
-    mutationFn: async ({ markerId, point }: { markerId: string; point: { x: number; y: number } }) => {
-      const { error } = await requireSupabase().from("map_markers").update({
-        x: point.x,
-        y: point.y,
-      }).eq("id", markerId).eq("campus_id", campusId);
-      if (error) throw error;
-    },
-    onSuccess: () => { setMessage("Marker position saved."); refresh(); },
-    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not move marker."),
-  });
-  const removeMarker = useMutation({
-    mutationFn: async (id: string) => {
-      const { error } = await requireSupabase().from("map_markers").delete().eq("id", id);
-      if (error) throw error;
-    },
-    onSuccess: refresh,
-    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not remove marker."),
-  });
-  const routeNodes = useQuery({
-    queryKey: ["admin-route-nodes", selectedMap?.id],
-    queryFn: async () => {
-      const { data, error } = await requireSupabase().from("route_nodes").select("*")
-        .eq("map_id", selectedMap!.id).order("created_at");
-      if (error) throw error;
-      return data;
-    },
-    enabled: Boolean(selectedMap?.id),
-  });
-  const routeEdges = useQuery({
-    queryKey: ["admin-route-edges", campusId],
-    queryFn: async () => {
-      const { data, error } = await requireSupabase().from("route_edges").select("*")
-        .eq("campus_id", campusId).order("created_at", { ascending: false });
-      if (error) throw error;
-      return data;
-    },
-    enabled: Boolean(campusId),
-  });
-  const addRouteNode = useMutation({
-    mutationFn: async (point: { x: number; y: number }) => {
-      if (!selectedMap || !campus.data) throw new Error("Select a map before placing a route node.");
+      if (!selectedMap || !campus.data) throw new Error("Upload or select a map first.");
+      const nextIndex = (routeNodes.data?.length ?? 0) + 1;
       const { error } = await requireSupabase().from("route_nodes").insert({
         institution_id: campus.data.institution_id,
         campus_id: campusId,
@@ -903,7 +810,7 @@ export function MapManagementPage() {
           : null,
         floor_id: selectedMap.floor_id,
         marker_id: null,
-        label: routeNodeLabel.trim() || routeNodeType,
+        label: routeNodeLabel.trim() || `Node ${nextIndex}`,
         node_type: routeNodeType,
         x: Math.max(0, Math.min(1, point.x)),
         y: Math.max(0, Math.min(1, point.y)),
@@ -912,12 +819,12 @@ export function MapManagementPage() {
     },
     onSuccess: () => {
       setRouteNodeLabel("");
-      setMessage("Navigation node saved.");
-      void queryClient.invalidateQueries({ queryKey: ["admin-route-nodes", selectedMap?.id] });
+      setMessage("Node added.");
+      refresh();
     },
-    onError: (error) => setMessage(`Could not save route node: ${error instanceof Error ? error.message : "unexpected error."}`),
+    onError: (error) => setMessage(`Could not add node: ${error instanceof Error ? error.message : "unexpected error."}`),
   });
-  const moveRouteNode = useMutation({
+  const moveNode = useMutation({
     mutationFn: async ({ nodeId, point }: { nodeId: string; point: { x: number; y: number } }) => {
       const { error } = await requireSupabase().from("route_nodes").update({
         x: point.x,
@@ -926,46 +833,26 @@ export function MapManagementPage() {
       if (error) throw error;
     },
     onSuccess: () => {
-      setMessage("Navigation node position saved.");
-      void queryClient.invalidateQueries({ queryKey: ["admin-route-nodes", selectedMap?.id] });
+      setMessage("Node position updated.");
+      refresh();
     },
-    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not move route node."),
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not move node."),
   });
-  const addRouteEdge = useMutation({
-    mutationFn: async () => {
-      const fromNode = routeNodes.data?.find((node) => node.id === fromNodeId);
-      const toNode = routeNodes.data?.find((node) => node.id === toNodeId);
-      const distanceMeters = Number(distance);
-      if (!fromNode || !toNode || !campus.data) throw new Error("Choose two navigation nodes.");
-      if (fromNode.id === toNode.id) throw new Error("Choose different start and end nodes.");
-      if (!Number.isFinite(distanceMeters) || distanceMeters <= 0) throw new Error("Distance must be greater than zero.");
-      const { error } = await requireSupabase().from("route_edges").insert({
-        institution_id: campus.data.institution_id,
-        campus_id: campusId,
-        from_node_id: fromNode.id,
-        to_node_id: toNode.id,
-        distance_m: distanceMeters,
-        is_accessible: accessible,
-        connection_type: connectionType,
-        is_bidirectional: bidirectional,
-      });
+  const moveMarker = useMutation({
+    mutationFn: async ({ markerId, point }: { markerId: string; point: { x: number; y: number } }) => {
+      const { error } = await requireSupabase().from("map_markers").update({
+        x: point.x,
+        y: point.y,
+      }).eq("id", markerId).eq("campus_id", campusId);
       if (error) throw error;
     },
     onSuccess: () => {
-      setMessage("Navigation connection saved.");
-      void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] });
+      setMessage("Marker position updated.");
+      refresh();
     },
-    onError: (error) => setMessage(`Could not save navigation connection: ${error instanceof Error ? error.message : "unexpected error."}`),
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not move marker."),
   });
-  const removeRouteEdge = useMutation({
-    mutationFn: async (edgeId: string) => {
-      const { error } = await requireSupabase().from("route_edges").delete().eq("id", edgeId).eq("campus_id", campusId);
-      if (error) throw error;
-    },
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] }),
-    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not remove navigation connection."),
-  });
-  const removeRouteNode = useMutation({
+  const removeNode = useMutation({
     mutationFn: async (nodeId: string) => {
       const client = requireSupabase();
       const { error: edgeFromError } = await client.from("route_edges").delete().eq("from_node_id", nodeId).eq("campus_id", campusId);
@@ -976,161 +863,225 @@ export function MapManagementPage() {
       if (error) throw error;
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["admin-route-nodes", selectedMap?.id] });
-      void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] });
+      setMessage("Node deleted.");
+      refresh();
     },
-    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not remove navigation node."),
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not delete node."),
   });
-  const displayMarkers =
-    placementMode === "route"
-      ? [
-          ...(markers.data ?? []),
-          ...(routeNodes.data ?? []).map((node) => ({
-            id: `route:${node.id}`,
-            x: node.x,
-            y: node.y,
-            label: node.label ?? node.node_type,
-            marker_type: "route",
-          })),
-        ]
-      : (markers.data ?? []);
-  const currentNodeIds = new Set((routeNodes.data ?? []).map((node) => node.id));
-  const currentEdges = routeEdges.data?.filter((edge) => currentNodeIds.has(edge.from_node_id) && currentNodeIds.has(edge.to_node_id)) ?? [];
+  const removeMarker = useMutation({
+    mutationFn: async (id: string) => {
+      const { error } = await requireSupabase().from("map_markers").delete().eq("id", id);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setMessage("Marker deleted.");
+      refresh();
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not delete marker."),
+  });
+  const clearAllNodes = useMutation({
+    mutationFn: async () => {
+      if (!selectedMap) return;
+      const client = requireSupabase();
+      const ids = (routeNodes.data ?? []).map((item) => item.id);
+      if (ids.length > 0) {
+        const { error: fromError } = await client.from("route_edges").delete().in("from_node_id", ids);
+        if (fromError) throw fromError;
+        const { error: toError } = await client.from("route_edges").delete().in("to_node_id", ids);
+        if (toError) throw toError;
+        const { error: delError } = await client.from("route_nodes").delete().eq("map_id", selectedMap.id);
+        if (delError) throw delError;
+      }
+    },
+    onSuccess: () => {
+      setMessage("All nodes deleted from this map.");
+      refresh();
+    },
+    onError: (err) => setMessage(err instanceof Error ? err.message : "Could not clear nodes."),
+  });
+
+  const displayMarkers = [
+    ...(markers.data ?? []),
+    ...(routeNodes.data ?? []).map((node) => ({
+      id: `route:${node.id}`,
+      x: node.x,
+      y: node.y,
+      label: node.label ?? node.node_type,
+      marker_type: "route",
+    })),
+  ];
 
   if (data.isLoading || campus.isLoading) return <LoadingState />;
-  if (data.error || campus.error || routeNodes.error || routeEdges.error) return <ErrorState error={data.error ?? campus.error ?? routeNodes.error ?? routeEdges.error} />;
+  if (data.error || campus.error || routeNodes.error) return <ErrorState error={data.error ?? campus.error ?? routeNodes.error} />;
   return (
     <>
-      <PageTitle title="Map management" description="Manage outdoor and floor maps, location markers, and walking routes." />
-      <Card className="form-stack">
-        {message && <p className={message.includes("failed") || message.includes("Could not") ? "alert alert-error" : "alert alert-success"} role="status">{message}</p>}
-        <div className="route-form">
-          <FormField label="Map type">
-            <select onChange={(event) => setMapType(event.target.value as "outdoor" | "floor")} value={mapType}>
-              <option value="outdoor">Outdoor campus map</option>
-              <option value="floor">Indoor floor map</option>
-            </select>
-          </FormField>
-          {mapType === "floor" && <FormField label="Floor">
-            <select onChange={(event) => setFloorId(event.target.value)} value={floorId}>
-              <option value="">Choose a floor</option>
-              {data.data?.floors.map((floor) => <option key={floor.id} value={floor.id}>{floor.name}</option>)}
-            </select>
-          </FormField>}
-        </div>
-        <FormField label="Upload map image (PNG, JPEG, WebP; up to 10 MB)">
-          <input accept="image/png,image/jpeg,image/webp" type="file" onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            if (file) upload.mutate(file);
-            event.currentTarget.value = "";
-          }} />
-        </FormField>
-        <label className="checkbox-field">
-          <input checked={publishOnUpload} onChange={(event) => setPublishOnUpload(event.target.checked)} type="checkbox" />
-          Publish immediately so students and visitors can view this map
-        </label>
-        {upload.isPending && <LoadingState label="Uploading map…" />}
-        {data.data?.maps.length ? (
-          <>
-            <FormField label="Campus map">
-              <select value={selectedMap?.id ?? ""} onChange={(event) => setSelectedMapId(event.target.value)}>
-                {data.data.maps.map((map) => <option key={map.id} value={map.id}>{map.name} · {map.map_type === "floor" ? "Floor plan" : "Outdoor"} · {map.is_published ? "Published" : "Draft"}</option>)}
+      <PageTitle
+        title="Map management"
+        description="Upload a campus map, then click on the map to add nodes or delete existing ones."
+      />
+      <div className="simple-map-stack">
+        <Card className="form-stack">
+          {message && (
+            <p className={message.includes("failed") || message.includes("Could not") ? "alert alert-error" : "alert alert-success"} role="status">
+              {message}
+            </p>
+          )}
+          <div className="simple-map-upload-row">
+            <FormField label="Map type">
+              <select onChange={(event) => setMapType(event.target.value as "outdoor" | "floor")} value={mapType}>
+                <option value="outdoor">Outdoor campus map</option>
+                <option value="floor">Indoor floor map</option>
               </select>
             </FormField>
-            {selectedMap && !selectedMap.is_published && (
-              <div className="alert alert-error" role="status">
-                <span><strong>Draft map:</strong> This uploaded map is hidden from students and visitors until published.</span>
-                <Button disabled={!selectedMap.image_path || publish.isPending} onClick={() => publish.mutate()}>
-                  Publish for students &amp; visitors
-                </Button>
-              </div>
-            )}
-            <div className="form-actions">
-              <StatusBadge>{selectedMap?.is_published ? "Published" : "Draft"}</StatusBadge>
-              <Button disabled={!selectedMap?.image_path || publish.isPending} onClick={() => publish.mutate()}>Publish map</Button>
-              {(routeNodes.data?.length ?? 0) > 0 && (
-                <Button disabled={clearMapRoutes.isPending} onClick={() => clearMapRoutes.mutate()} variant="secondary">
-                  Clear route overlay
-                </Button>
-              )}
-              <Button
-                disabled={!selectedMap || deleteMap.isPending}
-                onClick={() => { setDeleteError(""); setDeleteConfirmOpen(true); }}
-                variant="danger"
-              >
-                Delete map
-              </Button>
-            </div>
-            {image.isLoading && <LoadingState label="Loading map preview…" />}
-            {image.error && <ErrorState error={image.error} />}
-            <div className="form-actions">
-              <Button variant={placementMode === "building" ? "primary" : "secondary"} onClick={() => setPlacementMode("building")}>Place building marker</Button>
-              <Button variant={placementMode === "route" ? "primary" : "secondary"} onClick={() => setPlacementMode("route")}>Place route node</Button>
-            </div>
-            {placementMode === "building" && !!data.data?.buildings.length && (
-              <FormField label="Building to place">
-                <select value={buildingId} onChange={(event) => setBuildingId(event.target.value)}>
-                  <option value="">Choose a building</option>
-                  {data.data.buildings.filter((building) => !selectedMap?.floor_id || data.data.floors.some((floor) => floor.id === selectedMap.floor_id && floor.building_id === building.id)).map((building) => <option key={building.id} value={building.id}>{building.name}</option>)}
+            {mapType === "floor" && (
+              <FormField label="Floor">
+                <select onChange={(event) => setFloorId(event.target.value)} value={floorId}>
+                  <option value="">Choose a floor</option>
+                  {data.data?.floors.map((floor) => <option key={floor.id} value={floor.id}>{floor.name}</option>)}
                 </select>
               </FormField>
             )}
-            {placementMode === "route" && (
-              <div className="route-form">
-                <FormField label="Node type">
-                  <select onChange={(event) => setRouteNodeType(event.target.value as typeof routeNodeType)} value={routeNodeType}>
-                    {["entrance", "junction", "room", "elevator", "stairs", "other"].map((item) => <option key={item} value={item}>{item}</option>)}
-                  </select>
-                </FormField>
-                <FormField label="Node label"><input onChange={(event) => setRouteNodeLabel(event.target.value)} value={routeNodeLabel} /></FormField>
+            <FormField label="Upload map image (PNG, JPEG, WebP · max 10 MB)">
+              <input
+                accept="image/png,image/jpeg,image/webp"
+                type="file"
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  if (file) upload.mutate(file);
+                  event.currentTarget.value = "";
+                }}
+              />
+            </FormField>
+          </div>
+          {upload.isPending && <LoadingState label="Uploading map…" />}
+
+          {data.data?.maps.length ? (
+            <div className="simple-map-select-row">
+              <FormField label="Active map">
+                <select value={selectedMap?.id ?? ""} onChange={(event) => setSelectedMapId(event.target.value)}>
+                  {data.data.maps.map((map) => (
+                    <option key={map.id} value={map.id}>
+                      {map.name} · {map.map_type === "floor" ? "Floor" : "Outdoor"} · {map.is_published ? "Published" : "Draft"}
+                    </option>
+                  ))}
+                </select>
+              </FormField>
+              <div className="form-actions align-end">
+                <StatusBadge>{selectedMap?.is_published ? "Published" : "Draft"}</StatusBadge>
+                {selectedMap && !selectedMap.is_published && (
+                  <Button disabled={!selectedMap.image_path || publish.isPending} onClick={() => publish.mutate()}>
+                    Publish map
+                  </Button>
+                )}
+                <Button
+                  disabled={!selectedMap || deleteMap.isPending}
+                  onClick={() => { setDeleteError(""); setDeleteConfirmOpen(true); }}
+                  variant="danger"
+                >
+                  Delete map
+                </Button>
               </div>
-            )}
+            </div>
+          ) : (
+            <EmptyState title="No campus map yet" description="Upload a map image above to start adding nodes." />
+          )}
+        </Card>
+
+        {selectedMap && (
+          <Card className="form-stack">
+            <div className="simple-node-toolbar">
+              <FormField label="Node name (optional)">
+                <input
+                  onChange={(event) => setRouteNodeLabel(event.target.value)}
+                  placeholder="e.g. Main Gate, Library (auto-named if blank)"
+                  value={routeNodeLabel}
+                />
+              </FormField>
+              <FormField label="Node type">
+                <select onChange={(event) => setRouteNodeType(event.target.value as typeof routeNodeType)} value={routeNodeType}>
+                  {["entrance", "junction", "room", "elevator", "stairs", "other"].map((item) => (
+                    <option key={item} value={item}>{item}</option>
+                  ))}
+                </select>
+              </FormField>
+            </div>
+            <p className="muted simple-map-hint">
+              Click anywhere on the map to add a node. Drag a node to move it, or click a node on the map to delete it.
+            </p>
+            {image.isLoading && <LoadingState label="Loading map preview…" />}
+            {image.error && <ErrorState error={image.error} />}
             {image.data && markers.data && routeNodes.data && (
               <MapCanvas
                 imageHeight={selectedMap?.image_height}
                 imageUrl={image.data}
                 imageWidth={selectedMap?.image_width}
                 markers={displayMarkers}
-                onMapClick={(point) => placementMode === "building" ? addMarker.mutate(point) : addRouteNode.mutate(point)}
-                onMarkerMove={(id, point) => id.startsWith("route:")
-                  ? moveRouteNode.mutate({ nodeId: id.slice(6), point })
-                  : moveMarker.mutate({ markerId: id, point })}
+                onMapClick={(point) => addNode.mutate(point)}
+                onMarkerDelete={(id) => (id.startsWith("route:")
+                  ? removeNode.mutate(id.slice(6))
+                  : removeMarker.mutate(id))}
+                onMarkerMove={(id, point) => (id.startsWith("route:")
+                  ? moveNode.mutate({ nodeId: id.slice(6), point })
+                  : moveMarker.mutate({ markerId: id, point }))}
                 tall
               />
             )}
-            {!data.data?.buildings.length && <p className="alert alert-error">Add a building before placing map markers.</p>}
-            <div className="marker-list"><h2>Markers</h2>{markers.error && <ErrorState error={markers.error} />}{markers.data?.map((marker) => <div className="list-row" key={marker.id}><span>{marker.label} · {Math.round(marker.x * 100)}%, {Math.round(marker.y * 100)}%</span><Button variant="danger" onClick={() => removeMarker.mutate(marker.id)}>Remove</Button></div>)}</div>
+
             <div className="marker-list">
-              <h2>Walking route nodes</h2>
-              {routeNodes.data?.map((node) => <div className="list-row" key={node.id}><span>{node.label ?? node.node_type} · {node.node_type}</span><Button disabled={removeRouteNode.isPending} variant="danger" onClick={() => removeRouteNode.mutate(node.id)}>Remove</Button></div>)}
-              {!routeNodes.data?.length && <p className="muted">No route nodes have been placed on this map yet.</p>}
-            </div>
-            <section className="marker-list">
-              <h2>Connect route nodes</h2>
-              <div className="route-form">
-                <FormField label="From"><select onChange={(event) => setFromNodeId(event.target.value)} value={fromNodeId}><option value="">Choose node</option>{routeNodes.data?.map((node) => <option key={node.id} value={node.id}>{node.label ?? node.node_type}</option>)}</select></FormField>
-                <FormField label="To"><select onChange={(event) => setToNodeId(event.target.value)} value={toNodeId}><option value="">Choose node</option>{routeNodes.data?.map((node) => <option key={node.id} value={node.id}>{node.label ?? node.node_type}</option>)}</select></FormField>
-                <FormField label="Distance (metres)"><input min="0.1" onChange={(event) => setDistance(event.target.value)} step="0.1" type="number" value={distance} /></FormField>
-                <FormField label="Connection type"><select onChange={(event) => setConnectionType(event.target.value as typeof connectionType)} value={connectionType}>{["walkway", "stairs", "elevator", "ramp", "door", "other"].map((item) => <option key={item} value={item}>{item}</option>)}</select></FormField>
+              <div className="section-heading compact">
+                <h2>Nodes ({routeNodes.data?.length ?? 0})</h2>
+                {(routeNodes.data?.length ?? 0) > 0 && (
+                  <Button
+                    disabled={clearAllNodes.isPending}
+                    onClick={() => clearAllNodes.mutate()}
+                    variant="secondary"
+                  >
+                    Delete all nodes
+                  </Button>
+                )}
               </div>
-              <label className="checkbox-field"><input checked={accessible} onChange={(event) => setAccessible(event.target.checked)} type="checkbox" /> Accessible path</label>
-              <label className="checkbox-field"><input checked={bidirectional} onChange={(event) => setBidirectional(event.target.checked)} type="checkbox" /> Bidirectional path</label>
-              <Button disabled={!fromNodeId || !toNodeId || addRouteEdge.isPending} onClick={() => addRouteEdge.mutate()}>Add connection</Button>
-              {currentEdges.map((edge) => {
-                const from = routeNodes.data?.find((node) => node.id === edge.from_node_id);
-                const to = routeNodes.data?.find((node) => node.id === edge.to_node_id);
-                return <div className="list-row" key={edge.id}><span>{from?.label ?? from?.node_type} → {to?.label ?? to?.node_type} · {edge.distance_m} m {edge.is_accessible ? "· Accessible" : ""}</span><Button disabled={removeRouteEdge.isPending} variant="danger" onClick={() => removeRouteEdge.mutate(edge.id)}>Remove</Button></div>;
-              })}
-            </section>
-          </>
-        ) : <EmptyState title="No campus map yet" description="Upload a map image to create the first draft." />}
-      </Card>
+              {routeNodes.data?.map((node) => (
+                <div className="list-row" key={node.id}>
+                  <span>
+                    <strong>{node.label ?? node.node_type}</strong> · {node.node_type} · {Math.round(node.x * 100)}%, {Math.round(node.y * 100)}%
+                  </span>
+                  <Button
+                    disabled={removeNode.isPending}
+                    onClick={() => removeNode.mutate(node.id)}
+                    variant="danger"
+                  >
+                    Delete
+                  </Button>
+                </div>
+              ))}
+              {!routeNodes.data?.length && (
+                <p className="muted">No nodes yet. Click anywhere on the map above to add a node.</p>
+              )}
+            </div>
+
+            {(markers.data?.length ?? 0) > 0 && (
+              <div className="marker-list">
+                <h2>Other markers ({markers.data?.length})</h2>
+                {markers.error && <ErrorState error={markers.error} />}
+                {markers.data?.map((marker) => (
+                  <div className="list-row" key={marker.id}>
+                    <span>{marker.label} · {Math.round(marker.x * 100)}%, {Math.round(marker.y * 100)}%</span>
+                    <Button disabled={removeMarker.isPending} onClick={() => removeMarker.mutate(marker.id)} variant="danger">
+                      Delete
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        )}
+      </div>
       {deleteConfirmOpen && selectedMap && (
         <ConfirmDialog
           busy={deleteMap.isPending}
           confirmLabel="Delete map"
           errorText={deleteError}
-          message={`Delete "${selectedMap.name}" along with its saved map markers, walking route nodes, and uploaded map file?`}
+          message={`Delete "${selectedMap.name}" along with all saved nodes and uploaded map file?`}
           onCancel={() => { setDeleteConfirmOpen(false); setDeleteError(""); }}
           onConfirm={() => deleteMap.mutate()}
           title={`Delete ${selectedMap.name}?`}

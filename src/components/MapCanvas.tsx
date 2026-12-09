@@ -125,6 +125,7 @@ export function MapCanvas({
   tall = false,
   onMapClick,
   onMarkerMove,
+  onMarkerDelete,
   onSelectDestination,
 }: {
   imageUrl: string;
@@ -137,6 +138,7 @@ export function MapCanvas({
   tall?: boolean;
   onMapClick?: (point: { x: number; y: number }) => void;
   onMarkerMove?: (markerId: string, point: { x: number; y: number }) => void;
+  onMarkerDelete?: (markerId: string) => void;
   onSelectDestination?: (marker: MapMarkerView) => void;
 }) {
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
@@ -306,7 +308,20 @@ export function MapCanvas({
               key={marker.id}
               position={position}
             >
-              <Popup>{marker.label}</Popup>
+              <Popup>
+                <div className="map-popup-content">
+                  <strong>{marker.label}</strong>
+                  {onMarkerDelete && (
+                    <button
+                      className="map-popup-action map-popup-danger"
+                      onClick={() => onMarkerDelete(marker.id)}
+                      type="button"
+                    >
+                      Delete node
+                    </button>
+                  )}
+                </div>
+              </Popup>
             </Marker>
           ) : (
             <CircleMarker center={position} key={marker.id} pathOptions={pathOptions} radius={isHighlighted ? 9 : 7.5}>
