@@ -52,6 +52,8 @@ function MapClickHandler({
   useMapEvents({
     click(event) {
       if (!onMapClick) return;
+      const target = event.originalEvent?.target as HTMLElement | null;
+      if (target?.closest(".leaflet-popup, .leaflet-marker-icon, .map-controls-overlay")) return;
       onMapClick({
         x: Math.max(0, Math.min(1, event.latlng.lng / mapWidth)),
         y: Math.max(0, Math.min(1, -event.latlng.lat / mapHeight)),
@@ -59,6 +61,76 @@ function MapClickHandler({
     },
   });
   return null;
+}
+
+function EditableMarkerPopup({
+  marker,
+  onRename,
+  onDelete,
+}: {
+  marker: MapMarkerView;
+  onRename?: (markerId: string, nextLabel: string) => void;
+  onDelete?: (markerId: string) => void;
+}) {
+  const [draftLabel, setDraftLabel] = useState(marker.label);
+
+  useEffect(() => {
+    setDraftLabel(marker.label);
+  }, [marker.label]);
+
+  return (
+    <form
+      className="map-popup-content"
+      onClick={(event) => event.stopPropagation()}
+      onSubmit={(event) => {
+        event.preventDefault();
+        const trimmed = draftLabel.trim();
+        if (trimmed && onRename) {
+          onRename(marker.id, trimmed);
+        }
+      }}
+    >
+      {onRename ? (
+        <>
+          <label className="map-popup-label">
+            <span>Node name</span>
+            <input
+              className="map-popup-input"
+              onChange={(event) => setDraftLabel(event.target.value)}
+              value={draftLabel}
+            />
+          </label>
+          <div className="map-popup-actions">
+            <button className="map-popup-action" type="submit">
+              Save
+            </button>
+            {onDelete && (
+              <button
+                className="map-popup-action map-popup-danger"
+                onClick={() => onDelete(marker.id)}
+                type="button"
+              >
+                Delete
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <strong>{marker.label}</strong>
+          {onDelete && (
+            <button
+              className="map-popup-action map-popup-danger"
+              onClick={() => onDelete(marker.id)}
+              type="button"
+            >
+              Delete node
+            </button>
+          )}
+        </>
+      )}
+    </form>
+  );
 }
 
 function MapViewportController({
@@ -125,6 +197,7 @@ export function MapCanvas({
   tall = false,
   onMapClick,
   onMarkerMove,
+  onMarkerRename,
   onMarkerDelete,
   onSelectDestination,
 }: {
@@ -138,6 +211,7 @@ export function MapCanvas({
   tall?: boolean;
   onMapClick?: (point: { x: number; y: number }) => void;
   onMarkerMove?: (markerId: string, point: { x: number; y: number }) => void;
+  onMarkerRename?: (markerId: string, nextLabel: string) => void;
   onMarkerDelete?: (markerId: string) => void;
   onSelectDestination?: (marker: MapMarkerView) => void;
 }) {
@@ -309,18 +383,11 @@ export function MapCanvas({
               position={position}
             >
               <Popup>
-                <div className="map-popup-content">
-                  <strong>{marker.label}</strong>
-                  {onMarkerDelete && (
-                    <button
-                      className="map-popup-action map-popup-danger"
-                      onClick={() => onMarkerDelete(marker.id)}
-                      type="button"
-                    >
-                      Delete node
-                    </button>
-                  )}
-                </div>
+                <EditableMarkerPopup
+                  marker={marker}
+                  onDelete={onMarkerDelete}
+                  onRename={onMarkerRename}
+                />
               </Popup>
             </Marker>
           ) : (

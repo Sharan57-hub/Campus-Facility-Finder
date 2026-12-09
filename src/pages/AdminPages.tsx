@@ -648,6 +648,8 @@ export function MapManagementPage() {
   const [mapType, setMapType] = useState<"outdoor" | "floor">("outdoor");
   const [floorId, setFloorId] = useState("");
   const [routeNodeLabel, setRouteNodeLabel] = useState("");
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  const [editingNodeName, setEditingNodeName] = useState("");
   const [message, setMessage] = useState("");
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleteError, setDeleteError] = useState("");
@@ -851,6 +853,38 @@ export function MapManagementPage() {
     },
     onError: (error) => setMessage(error instanceof Error ? error.message : "Could not move marker."),
   });
+  const renameNode = useMutation({
+    mutationFn: async ({ nodeId, label }: { nodeId: string; label: string }) => {
+      const trimmed = label.trim();
+      if (!trimmed) throw new Error("Node name cannot be empty.");
+      const { error } = await requireSupabase().from("route_nodes").update({
+        label: trimmed,
+      }).eq("id", nodeId).eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setEditingNodeId(null);
+      setEditingNodeName("");
+      setMessage("Node name updated.");
+      refresh();
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not rename node."),
+  });
+  const renameMarker = useMutation({
+    mutationFn: async ({ markerId, label }: { markerId: string; label: string }) => {
+      const trimmed = label.trim();
+      if (!trimmed) throw new Error("Node name cannot be empty.");
+      const { error } = await requireSupabase().from("map_markers").update({
+        label: trimmed,
+      }).eq("id", markerId).eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setMessage("Marker name updated.");
+      refresh();
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Could not rename marker."),
+  });
   const removeNode = useMutation({
     mutationFn: async (nodeId: string) => {
       const client = requireSupabase();
@@ -998,7 +1032,7 @@ export function MapManagementPage() {
               </FormField>
             </div>
             <p className="muted simple-map-hint">
-              Click anywhere on the map to add a node. Drag a node to move it, or click a node on the map to delete it.
+              Click anywhere on the map to add a node. Click an existing node to edit its name or delete it, or drag it to move.
             </p>
             {image.isLoading && <LoadingState label="Loading map preview…" />}
             {image.error && <ErrorState error={image.error} />}
@@ -1015,6 +1049,9 @@ export function MapManagementPage() {
                 onMarkerMove={(id, point) => (id.startsWith("route:")
                   ? moveNode.mutate({ nodeId: id.slice(6), point })
                   : moveMarker.mutate({ markerId: id, point }))}
+                onMarkerRename={(id, label) => (id.startsWith("route:")
+                  ? renameNode.mutate({ nodeId: id.slice(6), label })
+                  : renameMarker.mutate({ markerId: id, label }))}
                 tall
               />
             )}
@@ -1034,16 +1071,67 @@ export function MapManagementPage() {
               </div>
               {routeNodes.data?.map((node) => (
                 <div className="list-row" key={node.id}>
-                  <span>
-                    <strong>{node.label ?? "Node"}</strong> · {Math.round(node.x * 100)}%, {Math.round(node.y * 100)}%
-                  </span>
-                  <Button
-                    disabled={removeNode.isPending}
-                    onClick={() => removeNode.mutate(node.id)}
-                    variant="danger"
-                  >
-                    Delete
-                  </Button>
+                  {editingNodeId === node.id ? (
+                    <form
+                      className="simple-node-edit-form"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        renameNode.mutate({ nodeId: node.id, label: editingNodeName });
+                      }}
+                    >
+                      <input
+                        aria-label="Edit node name"
+                        onChange={(event) => setEditingNodeName(event.target.value)}
+                        required
+                        value={editingNodeName}
+                      />
+                      <div className="simple-node-row-actions">
+                        <Button disabled={renameNode.isPending} type="submit">
+                          Save
+                        </Button>
+                        <Button
+                          onClick={() => {
+                            setEditingNodeId(null);
+                            setEditingNodeName("");
+                          }}
+                          variant="secondary"
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          disabled={removeNode.isPending}
+                          onClick={() => removeNode.mutate(node.id)}
+                          variant="danger"
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <span>
+                        <strong>{node.label ?? "Node"}</strong> · {Math.round(node.x * 100)}%, {Math.round(node.y * 100)}%
+                      </span>
+                      <div className="simple-node-row-actions">
+                        <Button
+                          onClick={() => {
+                            setEditingNodeId(node.id);
+                            setEditingNodeName(node.label ?? "Node");
+                          }}
+                          variant="secondary"
+                        >
+                          Edit
+                        </Button>
+                        <Button
+                          disabled={removeNode.isPending}
+                          onClick={() => removeNode.mutate(node.id)}
+                          variant="danger"
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    </>
+                  )}
                 </div>
               ))}
               {!routeNodes.data?.length && (

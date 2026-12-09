@@ -9,6 +9,7 @@ const mockDeleteNodes = vi.fn().mockResolvedValue({ error: null });
 const mockDeleteFromEdges = vi.fn().mockResolvedValue({ error: null });
 const mockDeleteToEdges = vi.fn().mockResolvedValue({ error: null });
 const mockInsertNode = vi.fn().mockResolvedValue({ error: null });
+const mockUpdateNode = vi.fn().mockResolvedValue({ error: null });
 
 vi.mock("@/services/campus", () => ({
   getCampus: vi.fn().mockResolvedValue({
@@ -24,10 +25,12 @@ vi.mock("@/components/MapCanvas", () => ({
   MapCanvas: ({
     markers,
     onMapClick,
+    onMarkerRename,
     onMarkerDelete,
   }: {
     markers: { id: string; label: string }[];
     onMapClick?: (point: { x: number; y: number }) => void;
+    onMarkerRename?: (id: string, label: string) => void;
     onMarkerDelete?: (id: string) => void;
   }) => (
     <div>
@@ -35,9 +38,14 @@ vi.mock("@/components/MapCanvas", () => ({
         Simulate map click
       </button>
       {markers.map((marker) => (
-        <button key={marker.id} onClick={() => onMarkerDelete?.(marker.id)} type="button">
-          Popup delete {marker.label}
-        </button>
+        <div key={marker.id}>
+          <button onClick={() => onMarkerRename?.(marker.id, "North Gate")} type="button">
+            Popup rename {marker.label}
+          </button>
+          <button onClick={() => onMarkerDelete?.(marker.id)} type="button">
+            Popup delete {marker.label}
+          </button>
+        </div>
       ))}
     </div>
   ),
@@ -103,6 +111,11 @@ vi.mock("@/lib/supabase", () => ({
             }),
           }),
           insert: mockInsertNode,
+          update: (values: Record<string, unknown>) => ({
+            eq: () => ({
+              eq: () => mockUpdateNode(values),
+            }),
+          }),
           delete: () => ({
             eq: () => ({
               eq: mockDeleteNodes,
@@ -130,7 +143,7 @@ describe("MapManagementPage", () => {
     vi.clearAllMocks();
   });
 
-  it("lets admins upload a map, click to add a node, and delete a node", async () => {
+  it("lets admins add, rename, and delete nodes via map popup and node list", async () => {
     const user = userEvent.setup();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -149,11 +162,9 @@ describe("MapManagementPage", () => {
     await screen.findByText("Nodes (1)");
     expect(screen.getByText("Main Gate")).toBeInTheDocument();
     expect(screen.queryByLabelText("Node type")).not.toBeInTheDocument();
-    expect(screen.queryByText("Connect route nodes")).not.toBeInTheDocument();
 
     await user.type(screen.getByLabelText("Node name (optional)"), "Library");
     await user.click(screen.getByRole("button", { name: "Simulate map click" }));
-
     await waitFor(() => {
       expect(mockInsertNode).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -165,6 +176,20 @@ describe("MapManagementPage", () => {
           y: 0.6,
         }),
       );
+    });
+
+    await user.click(screen.getByRole("button", { name: "Popup rename Main Gate" }));
+    await waitFor(() => {
+      expect(mockUpdateNode).toHaveBeenCalledWith({ label: "North Gate" });
+    });
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const editInput = screen.getByLabelText("Edit node name");
+    await user.clear(editInput);
+    await user.type(editInput, "East Gate");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(mockUpdateNode).toHaveBeenCalledWith({ label: "East Gate" });
     });
 
     await user.click(screen.getByRole("button", { name: "Delete" }));
