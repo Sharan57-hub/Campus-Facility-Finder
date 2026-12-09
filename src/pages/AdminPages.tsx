@@ -8,6 +8,7 @@ import { MapCanvas } from "@/components/MapCanvas";
 import { WebsiteQrPoster } from "@/components/WebsiteQrPoster";
 import { buildWebsiteQrPosterSvg, renderPosterSvgToPngBlob } from "@/components/websiteQrPosterSvg";
 import { getCampus, getMapImageUrl, listMapMarkers } from "@/services/campus";
+import { formatMapTimestamp, getLatestMapTimestamp, mergeMapDisplayMarkers } from "@/lib/mapDetails";
 import { requireSupabase } from "@/lib/supabase";
 
 type AdminResource = "buildings" | "floors" | "facilities" | "rooms" | "users";
@@ -798,6 +799,11 @@ export function MapManagementPage() {
     },
     onError: (err) => setDeleteError(err instanceof Error ? err.message : "Could not delete map."),
   });
+  const touchCampusMap = async (mapId: string) => {
+    const table = requireSupabase().from("campus_maps");
+    if (typeof table.update !== "function") return;
+    await table.update({ updated_at: new Date().toISOString() }).eq("id", mapId);
+  };
   const addNode = useMutation({
     mutationFn: async (point: { x: number; y: number }) => {
       if (!selectedMap || !campus.data) throw new Error("Upload or select a map first.");
@@ -817,6 +823,7 @@ export function MapManagementPage() {
         y: Math.max(0, Math.min(1, point.y)),
       });
       if (error) throw error;
+      await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
       setRouteNodeLabel("");
@@ -832,6 +839,7 @@ export function MapManagementPage() {
         y: point.y,
       }).eq("id", nodeId).eq("campus_id", campusId);
       if (error) throw error;
+      if (selectedMap) await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
       setMessage("Node position updated.");
@@ -846,6 +854,7 @@ export function MapManagementPage() {
         y: point.y,
       }).eq("id", markerId).eq("campus_id", campusId);
       if (error) throw error;
+      if (selectedMap) await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
       setMessage("Marker position updated.");
@@ -861,6 +870,7 @@ export function MapManagementPage() {
         label: trimmed,
       }).eq("id", nodeId).eq("campus_id", campusId);
       if (error) throw error;
+      if (selectedMap) await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
       setEditingNodeId(null);
@@ -878,6 +888,7 @@ export function MapManagementPage() {
         label: trimmed,
       }).eq("id", markerId).eq("campus_id", campusId);
       if (error) throw error;
+      if (selectedMap) await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
       setMessage("Marker name updated.");
@@ -894,6 +905,7 @@ export function MapManagementPage() {
       if (edgeToError) throw edgeToError;
       const { error } = await client.from("route_nodes").delete().eq("id", nodeId).eq("campus_id", campusId);
       if (error) throw error;
+      if (selectedMap) await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
       setMessage("Node deleted.");
@@ -905,6 +917,7 @@ export function MapManagementPage() {
     mutationFn: async (id: string) => {
       const { error } = await requireSupabase().from("map_markers").delete().eq("id", id);
       if (error) throw error;
+      if (selectedMap) await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
       setMessage("Marker deleted.");
@@ -924,6 +937,7 @@ export function MapManagementPage() {
         if (toError) throw toError;
         const { error: delError } = await client.from("route_nodes").delete().eq("map_id", selectedMap.id);
         if (delError) throw delError;
+        await touchCampusMap(selectedMap.id);
       }
     },
     onSuccess: () => {
@@ -933,16 +947,10 @@ export function MapManagementPage() {
     onError: (err) => setMessage(err instanceof Error ? err.message : "Could not clear nodes."),
   });
 
-  const displayMarkers = [
-    ...(markers.data ?? []),
-    ...(routeNodes.data ?? []).map((node) => ({
-      id: `route:${node.id}`,
-      x: node.x,
-      y: node.y,
-      label: node.label ?? node.node_type,
-      marker_type: "route",
-    })),
-  ];
+  const displayMarkers = mergeMapDisplayMarkers(markers.data ?? [], routeNodes.data ?? []);
+  const latestMapUpdatedText = formatMapTimestamp(
+    getLatestMapTimestamp(selectedMap, markers.data ?? [], routeNodes.data ?? []),
+  );
 
   if (data.isLoading || campus.isLoading) return <LoadingState />;
   if (data.error || campus.error || routeNodes.error) return <ErrorState error={data.error ?? campus.error ?? routeNodes.error} />;
@@ -1001,6 +1009,9 @@ export function MapManagementPage() {
               </FormField>
               <div className="form-actions align-end">
                 <StatusBadge>{selectedMap?.is_published ? "Published" : "Draft"}</StatusBadge>
+                {latestMapUpdatedText && (
+                  <span className="meta-chip">Updated {latestMapUpdatedText}</span>
+                )}
                 {selectedMap && !selectedMap.is_published && (
                   <Button disabled={!selectedMap.image_path || publish.isPending} onClick={() => publish.mutate()}>
                     Publish map

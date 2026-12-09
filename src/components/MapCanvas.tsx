@@ -361,7 +361,7 @@ export function MapCanvas({
           const isHighlighted = highlightedNodeId === marker.id || marker.marker_type === "selected";
           const pathOptions = {
             color: "#FFFFFF",
-            fillColor: isHighlighted ? "#E87922" : marker.marker_type === "route" ? "#6B7280" : "#242529",
+            fillColor: isHighlighted ? "#E87922" : marker.marker_type === "route" ? "#0B2D52" : "#242529",
             fillOpacity: 1,
             weight: 2.5,
           };
@@ -395,7 +395,7 @@ export function MapCanvas({
               <Popup>
                 <div className="map-popup-content">
                   <strong>{marker.label}</strong>
-                  {onSelectDestination && (marker.building_id || marker.marker_type !== "route") && (
+                  {onSelectDestination && (
                     <button
                       className="map-popup-action"
                       onClick={() => onSelectDestination(marker)}

@@ -234,6 +234,7 @@ export async function getCampusMap(campusId: string, floorId?: string) {
     .select("*")
     .eq("campus_id", campusId)
     .eq("is_published", true)
+    .order("updated_at", { ascending: false })
     .order("created_at", { ascending: false });
   query = floorId ? query.eq("floor_id", floorId) : query.is("floor_id", null);
   const { data, error } = await query.limit(1).maybeSingle();
@@ -245,6 +246,7 @@ export async function getCampusMap(campusId: string, floorId?: string) {
     .select("*")
     .eq("campus_id", campusId)
     .eq("is_published", true)
+    .order("updated_at", { ascending: false })
     .order("created_at", { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -255,9 +257,19 @@ export async function getCampusMap(campusId: string, floorId?: string) {
 export async function listMapMarkers(mapId: string) {
   const { data, error } = await requireSupabase()
     .from("map_markers")
-    .select("id,map_id,label,x,y,marker_type,building_id,floor_id,room_id,facility_id,campus_id,institution_id")
+    .select("id,map_id,label,x,y,marker_type,building_id,floor_id,room_id,facility_id,campus_id,institution_id,created_at,updated_at")
     .eq("map_id", mapId)
-    .order("label");
+    .order("updated_at", { ascending: false });
+  if (error) throw error;
+  return data;
+}
+
+export async function listMapNodes(mapId: string) {
+  const { data, error } = await requireSupabase()
+    .from("route_nodes")
+    .select("id,map_id,label,node_type,x,y,building_id,floor_id,marker_id,campus_id,institution_id,created_at,updated_at")
+    .eq("map_id", mapId)
+    .order("updated_at", { ascending: false });
   if (error) throw error;
   return data;
 }

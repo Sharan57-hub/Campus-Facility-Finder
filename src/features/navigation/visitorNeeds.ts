@@ -90,7 +90,7 @@ export type NeedSearchCandidate = {
   nodes: GraphNode[];
   buildings: Array<{ id: string; name: string; code: string | null }>;
   facilities: Array<{ id: string; name: string; category?: string | null; building_id: string | null }>;
-  markers?: Array<{ label: string; building_id: string | null; x: number; y: number }>;
+  markers?: Array<{ label: string; building_id?: string | null; x: number; y: number }>;
 };
 
 export function resolveVisitorNeedTarget(
@@ -145,7 +145,7 @@ export function resolveVisitorNeedTarget(
         return {
           nodeId: matchedNode.id,
           summary: marker.label,
-          matchedBuildingId: marker.building_id,
+          matchedBuildingId: marker.building_id ?? null,
         };
       }
     }

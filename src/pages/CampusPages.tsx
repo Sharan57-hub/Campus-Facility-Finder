@@ -31,9 +31,16 @@ import {
   getMapImageUrl,
   listCampusBuildings,
   listMapMarkers,
+  listMapNodes,
   searchFacilities,
   searchRooms,
 } from "@/services/campus";
+import {
+  buildUpdatedMapItems,
+  formatMapTimestamp,
+  getLatestMapTimestamp,
+  mergeMapDisplayMarkers,
+} from "@/lib/mapDetails";
 import type { RouteEdge } from "@/types/database";
 
 const feedbackSchema = z.object({
@@ -148,18 +155,39 @@ function CampusMapPanel({ campusId, mode }: { campusId: string; mode: "student" 
     queryKey: ["campus-map", campusId],
     queryFn: async () => {
       const map = await getCampusMap(campusId);
-      if (!map?.image_path) return { map, imageUrl: null, markers: [] };
-      const [imageUrl, markers] = await Promise.all([
+      if (!map?.image_path) return { map, imageUrl: null, markers: [], nodes: [] };
+      const [imageUrl, markers, nodes] = await Promise.all([
         getMapImageUrl(map.image_path),
         listMapMarkers(map.id),
+        listMapNodes(map.id),
       ]);
-      return { map, imageUrl, markers };
+      return { map, imageUrl, markers, nodes };
     },
     enabled: Boolean(campusId),
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
   });
+  const displayMarkers = useMemo(
+    () => mergeMapDisplayMarkers(data?.markers ?? [], data?.nodes ?? []),
+    [data?.markers, data?.nodes],
+  );
+  const lastUpdatedText = formatMapTimestamp(
+    getLatestMapTimestamp(data?.map, data?.markers ?? [], data?.nodes ?? []),
+  );
   return (
     <Card>
-      <div className="section-heading compact"><h2>Campus map</h2><Button to={`/app/${campusId}/${mode}/map`} variant="secondary">Open full map</Button></div>
+      <div className="section-heading compact">
+        <div>
+          <h2>Campus map</h2>
+          {lastUpdatedText && (
+            <p className="muted map-updated-caption">
+              Updated {lastUpdatedText} · {displayMarkers.length} {displayMarkers.length === 1 ? "location" : "locations"}
+            </p>
+          )}
+        </div>
+        <Button to={`/app/${campusId}/${mode}/map`} variant="secondary">Open full map</Button>
+      </div>
       {isLoading && <LoadingState label="Loading published campus map…" />}
       {error && <ErrorState error={error} />}
       {!isLoading && !error && !data?.imageUrl && <EmptyState title="Map unavailable" description="A campus administrator has not published a map for this campus." />}
@@ -168,7 +196,7 @@ function CampusMapPanel({ campusId, mode }: { campusId: string; mode: "student" 
           imageHeight={data.map?.image_height}
           imageUrl={data.imageUrl}
           imageWidth={data.map?.image_width}
-          markers={data.markers}
+          markers={displayMarkers}
           tall
         />
       )}
@@ -571,11 +599,18 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
     queryKey: ["campus-map", campusId],
     queryFn: async () => {
       const map = await getCampusMap(campusId);
-      if (!map?.image_path) return { map, imageUrl: null, markers: [] };
-      const [imageUrl, markers] = await Promise.all([getMapImageUrl(map.image_path), listMapMarkers(map.id)]);
-      return { map, imageUrl, markers };
+      if (!map?.image_path) return { map, imageUrl: null, markers: [], nodes: [] };
+      const [imageUrl, markers, nodes] = await Promise.all([
+        getMapImageUrl(map.image_path),
+        listMapMarkers(map.id),
+        listMapNodes(map.id),
+      ]);
+      return { map, imageUrl, markers, nodes };
     },
     enabled: Boolean(campusId),
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
   });
   const graphQuery = useQuery({
     queryKey: ["route-graph", campusId],
@@ -628,39 +663,84 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
     onError: (saveError) => setSavedMessage(saveError instanceof Error ? saveError.message : "Could not save marker."),
   });
 
+  const displayMarkers = useMemo(
+    () => mergeMapDisplayMarkers(data?.markers ?? [], data?.nodes ?? []),
+    [data?.markers, data?.nodes],
+  );
+  const updatedMapItems = useMemo(
+    () => buildUpdatedMapItems(data?.markers ?? [], data?.nodes ?? []),
+    [data?.markers, data?.nodes],
+  );
+  const lastUpdatedText = formatMapTimestamp(
+    getLatestMapTimestamp(data?.map, data?.markers ?? [], data?.nodes ?? []),
+  );
+
   const locationChoices = useMemo(
     () =>
       buildLocationChoices(
-        [],
+        (data?.nodes ?? []) as GraphNode[],
         graphQuery.data?.buildings ?? [],
-        data?.markers ?? [],
+        displayMarkers,
       ),
-    [data?.markers, graphQuery.data?.buildings],
+    [data?.nodes, displayMarkers, graphQuery.data?.buildings],
   );
 
   const highlightedMarkerId = useMemo(() => {
-    if (!selectedBuildingId || !data?.markers.length) return undefined;
-    return data.markers.find((marker) => marker.building_id === selectedBuildingId || marker.id === selectedBuildingId)?.id;
-  }, [data?.markers, selectedBuildingId]);
+    if (!selectedBuildingId || !displayMarkers.length) return undefined;
+    return displayMarkers.find(
+      (marker) =>
+        marker.building_id === selectedBuildingId ||
+        marker.id === selectedBuildingId ||
+        marker.id === `route:${selectedBuildingId}`,
+    )?.id;
+  }, [displayMarkers, selectedBuildingId]);
+
+  const mapNodes = useMemo(() => data?.nodes ?? [], [data?.nodes]);
+  const hasMapNodes = mapNodes.length > 0;
+
+  function focusMapNode(node: (typeof mapNodes)[number]) {
+    const updatedLabel = formatMapTimestamp(node.updated_at ?? node.created_at);
+    const label = node.label ?? "Node";
+    setActiveNeed(node.id);
+    setSelectedBuildingId(node.id);
+    setFocusPoint({ x: node.x, y: node.y });
+    setNeedNotice(`${label}${updatedLabel ? ` · Updated ${updatedLabel}` : ""}`);
+  }
 
   function selectNeedOrQuery(term: string, markNeedKey = "") {
+    if (hasMapNodes) {
+      const normalized = term.trim().toLowerCase();
+      const matchedNode = mapNodes.find(
+        (node) =>
+          node.id === term ||
+          (node.label ?? "").toLowerCase() === normalized ||
+          (node.label ?? "").toLowerCase().includes(normalized),
+      );
+      if (matchedNode) {
+        focusMapNode(matchedNode);
+        return;
+      }
+    }
     if (!graphQuery.data) return;
     setActiveNeed(markNeedKey);
     const matched = resolveVisitorNeedTarget(term, {
       nodes: locationChoices,
       buildings: graphQuery.data.buildings,
       facilities: graphQuery.data.facilities,
-      markers: data?.markers,
+      markers: displayMarkers,
     });
     if (!matched.nodeId) {
-      setNeedNotice(`No exact block match for “${term}”. Choose a block from the dropdown or zoom directly on the map.`);
+      setNeedNotice(`No exact location match for “${term}”. Choose a location from the dropdown or zoom directly on the map.`);
       return;
     }
     const targetBuildingId = matched.matchedBuildingId ?? "";
     setSelectedBuildingId(targetBuildingId || matched.nodeId);
-    const matchedMarker = targetBuildingId
-      ? data?.markers.find((m) => m.building_id === targetBuildingId)
-      : undefined;
+    const matchedMarker = displayMarkers.find(
+      (m) =>
+        (targetBuildingId && m.building_id === targetBuildingId) ||
+        m.id === matched.nodeId ||
+        m.id === `route:${matched.nodeId}`,
+    );
     const matchedChoice = locationChoices.find((c) => c.id === matched.nodeId);
     if (matchedMarker) {
       setFocusPoint({ x: matchedMarker.x, y: matchedMarker.y });
@@ -684,7 +764,7 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
       selectNeedOrQuery(requestedQuery);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor, graphQuery.data, data?.markers, requestedDestination, requestedNeed, requestedQuery]);
+  }, [editor, graphQuery.data, data?.markers, data?.nodes, requestedDestination, requestedNeed, requestedQuery]);
 
   if (isLoading) return <LoadingState label="Loading published campus map…" />;
   if (error) return <ErrorState error={error} />;
@@ -709,47 +789,85 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
         ) : (
           <div className="map-quickbar">
             <div className="map-quickbar-top">
-              <div className="explorer-needs-row" aria-label="Quick campus needs">
-                {VISITOR_NEEDS.slice(0, 6).map((need) => (
-                  <button
-                    className={activeNeed === need.key ? "chip-btn active" : "chip-btn"}
-                    key={need.key}
-                    onClick={() => selectNeedOrQuery(need.key, need.key)}
-                    type="button"
-                  >
-                    {need.shortLabel}
-                  </button>
-                ))}
+              <div className="explorer-needs-row" aria-label={hasMapNodes ? "Campus map nodes" : "Quick campus needs"}>
+                {hasMapNodes
+                  ? mapNodes.slice(0, 8).map((node) => (
+                      <button
+                        className={highlightedMarkerId === `route:${node.id}` || activeNeed === node.id ? "chip-btn active" : "chip-btn"}
+                        key={node.id}
+                        onClick={() => focusMapNode(node)}
+                        type="button"
+                      >
+                        {node.label ?? "Node"}
+                      </button>
+                    ))
+                  : VISITOR_NEEDS.slice(0, 6).map((need) => (
+                      <button
+                        className={activeNeed === need.key ? "chip-btn active" : "chip-btn"}
+                        key={need.key}
+                        onClick={() => selectNeedOrQuery(need.key, need.key)}
+                        type="button"
+                      >
+                        {need.shortLabel}
+                      </button>
+                    ))}
               </div>
               <div className="map-quickbar-controls">
-                {!!graphQuery.data?.buildings.length && (
+                {hasMapNodes ? (
                   <select
-                    aria-label="Jump to campus block"
+                    aria-label="Jump to map node"
                     className="compact-select"
                     onChange={(event) => {
-                      const bId = event.target.value;
-                      setActiveNeed("");
-                      if (!bId) {
+                      const nodeId = event.target.value;
+                      if (!nodeId) {
                         setSelectedBuildingId("");
+                        setActiveNeed("");
                         setFocusPoint(null);
                         setNeedNotice("");
                         return;
                       }
-                      const b = graphQuery.data.buildings.find((item) => item.id === bId);
-                      const marker = data.markers.find((m) => m.building_id === bId);
-                      setSelectedBuildingId(bId);
-                      setFocusPoint(marker ? { x: marker.x, y: marker.y } : null);
-                      setNeedNotice(b ? `${b.name}${b.code ? ` (${b.code})` : ""}` : "");
+                      const node = mapNodes.find((item) => item.id === nodeId);
+                      if (node) focusMapNode(node);
                     }}
-                    value={selectedBuildingId}
+                    value={mapNodes.some((item) => item.id === selectedBuildingId) ? selectedBuildingId : ""}
                   >
-                    <option value="">Jump to block…</option>
-                    {graphQuery.data.buildings.map((building) => (
-                      <option key={building.id} value={building.id}>
-                        {building.name}{building.code ? ` (${building.code})` : ""}
+                    <option value="">Jump to node…</option>
+                    {mapNodes.map((node) => (
+                      <option key={node.id} value={node.id}>
+                        {node.label ?? "Node"}
                       </option>
                     ))}
                   </select>
+                ) : (
+                  !!graphQuery.data?.buildings.length && (
+                    <select
+                      aria-label="Jump to campus block"
+                      className="compact-select"
+                      onChange={(event) => {
+                        const bId = event.target.value;
+                        setActiveNeed("");
+                        if (!bId) {
+                          setSelectedBuildingId("");
+                          setFocusPoint(null);
+                          setNeedNotice("");
+                          return;
+                        }
+                        const b = graphQuery.data.buildings.find((item) => item.id === bId);
+                        const marker = data.markers.find((m) => m.building_id === bId);
+                        setSelectedBuildingId(bId);
+                        setFocusPoint(marker ? { x: marker.x, y: marker.y } : null);
+                        setNeedNotice(b ? `${b.name}${b.code ? ` (${b.code})` : ""}` : "");
+                      }}
+                      value={selectedBuildingId}
+                    >
+                      <option value="">Jump to block…</option>
+                      {graphQuery.data.buildings.map((building) => (
+                        <option key={building.id} value={building.id}>
+                          {building.name}{building.code ? ` (${building.code})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  )
                 )}
                 {(selectedBuildingId || activeNeed || needNotice) && (
                   <button
@@ -787,19 +905,68 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
           imageHeight={data.map?.image_height}
           imageUrl={data.imageUrl}
           imageWidth={data.map?.image_width}
-          markers={data.markers}
+          markers={displayMarkers}
           onMapClick={editor ? (point) => saveMarker.mutate(point) : undefined}
           onSelectDestination={!editor ? (marker) => {
-            if (marker.building_id) {
-              navigate(`${directionsBase}?destination=${encodeURIComponent(marker.building_id)}`);
-            } else {
-              navigate(directionsBase);
-            }
+            const targetId = marker.building_id ?? (marker.id.startsWith("route:") ? marker.id.slice(6) : marker.id);
+            navigate(`${directionsBase}?destination=${encodeURIComponent(targetId)}`);
           } : undefined}
           tall
         />
         {editor && <MarkerList campusId={campusId} markers={data.markers} />}
       </Card>
+      {!editor && (
+        <Card className="map-updates-card">
+          <div className="section-heading compact">
+            <div>
+              <h2>Latest map updates</h2>
+              <p className="muted map-updated-caption">
+                {data.map?.name} ({data.map?.map_type === "floor" ? "Floor plan" : "Outdoor campus map"})
+                {lastUpdatedText ? ` · Last updated ${lastUpdatedText}` : ""}
+              </p>
+            </div>
+            <StatusBadge>
+              {updatedMapItems.length} {updatedMapItems.length === 1 ? "node" : "nodes"}
+            </StatusBadge>
+          </div>
+          {updatedMapItems.length > 0 ? (
+            <div className="map-updates-list">
+              {updatedMapItems.map((item) => {
+                const updatedLabel = formatMapTimestamp(item.updatedAt);
+                const isSelected = highlightedMarkerId === item.id;
+                return (
+                  <div className={isSelected ? "list-row map-update-row selected" : "list-row map-update-row"} key={item.id}>
+                    <button
+                      className="map-update-focus-btn"
+                      onClick={() => {
+                        setSelectedBuildingId(item.targetId);
+                        setFocusPoint({ x: item.x, y: item.y });
+                        setNeedNotice(`${item.label}${updatedLabel ? ` · Updated ${updatedLabel}` : ""}`);
+                      }}
+                      type="button"
+                    >
+                      <strong>{item.label}</strong>
+                      <small className="muted">
+                        {updatedLabel ? `Updated ${updatedLabel}` : "Published on map"} · {Math.round(item.x * 100)}%, {Math.round(item.y * 100)}%
+                      </small>
+                    </button>
+                    <Button
+                      to={`${directionsBase}?destination=${encodeURIComponent(item.targetId)}`}
+                      variant="secondary"
+                    >
+                      Directions
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="muted">
+              Map image{lastUpdatedText ? ` updated ${lastUpdatedText}` : " published"}. No location nodes have been added yet.
+            </p>
+          )}
+        </Card>
+      )}
       <Card><h2>Map legend</h2><div className="legend-row"><span>Academic</span><span>Library</span><span>Dining</span><span>Sports</span><span>Health</span><span>Parking</span><span>Entrance</span></div></Card>
     </>
   );
@@ -870,12 +1037,23 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
     queryKey: ["route-map", campusId],
     queryFn: async () => {
       const map = await getCampusMap(campusId);
-      if (!map?.image_path) return { map, imageUrl: null, markers: [] };
-      const [imageUrl, markers] = await Promise.all([getMapImageUrl(map.image_path), listMapMarkers(map.id)]);
-      return { map, imageUrl, markers };
+      if (!map?.image_path) return { map, imageUrl: null, markers: [], nodes: [] };
+      const [imageUrl, markers, nodes] = await Promise.all([
+        getMapImageUrl(map.image_path),
+        listMapMarkers(map.id),
+        listMapNodes(map.id),
+      ]);
+      return { map, imageUrl, markers, nodes };
     },
     enabled: Boolean(campusId),
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
   });
+  const directionDisplayMarkers = useMemo(
+    () => mergeMapDisplayMarkers(markerQuery.data?.markers ?? [], markerQuery.data?.nodes ?? []),
+    [markerQuery.data?.markers, markerQuery.data?.nodes],
+  );
 
   // Build selectable endpoints: saved route nodes plus any public building/block without a saved node
   const locationChoices = useMemo(
@@ -994,7 +1172,7 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
             imageHeight={markerQuery.data.map?.image_height}
             imageUrl={markerQuery.data.imageUrl}
             imageWidth={markerQuery.data.map?.image_width}
-            markers={markerQuery.data.markers}
+            markers={directionDisplayMarkers}
             route={route}
             tall
           />

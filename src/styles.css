@@ -388,6 +388,23 @@ tr:nth-child(even) td { background: #FAFAFA; }
   background: var(--white);
 }
 .simple-node-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.map-updated-caption { margin: 2px 0 0; font-size: .8rem; }
+.map-updates-card { margin-top: 16px; display: grid; gap: 10px; }
+.map-updates-list { display: grid; }
+.map-update-row { padding: 10px 6px; border-radius: 10px; }
+.map-update-row.selected { background: var(--brand-tint); }
+.map-update-focus-btn {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.map-update-focus-btn:hover strong { color: var(--brand); }
 .map-frame { position: relative; width: 100%; height: clamp(460px, 70vh, 800px); overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--canvas); }
 .map-frame-tall { height: clamp(560px, 80vh, 920px); }
 .map-frame-expanded { position: fixed; inset: 12px; z-index: 900; width: auto; height: calc(100dvh - 24px); max-height: none; box-shadow: 0 24px 60px rgb(25 26 30 / 36%); }
