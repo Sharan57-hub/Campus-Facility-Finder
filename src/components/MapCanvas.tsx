@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as L from "leaflet";
-import { LocateFixed, Minus, Plus, Route } from "lucide-react";
+import { LocateFixed, Maximize2, Minimize2, Minus, Plus } from "lucide-react";
 import { CircleMarker, ImageOverlay, MapContainer, Marker, Polyline, Popup, useMap, useMapEvents } from "react-leaflet";
 import type { LatLngBoundsExpression } from "leaflet";
 import type { MapMarker } from "@/types/database";
@@ -9,11 +9,6 @@ export type MapMarkerView = Pick<MapMarker, "id" | "x" | "y" | "label" | "marker
   building_id?: string | null;
 };
 export type MapRoutePoint = { id: string; x: number; y: number; label: string | null; node_type: string };
-export type NetworkEdgeView = {
-  id: string;
-  from: { x: number; y: number };
-  to: { x: number; y: number };
-};
 
 const MAP_BASE_WIDTH = 1000;
 
@@ -69,12 +64,16 @@ function MapClickHandler({
 function MapViewportController({
   imageBounds,
   imageUrl,
+  isExpanded,
+  focusLatLng,
   routeKey,
   routePositions,
   onMapReady,
 }: {
   imageBounds: LatLngBoundsExpression;
   imageUrl: string;
+  isExpanded: boolean;
+  focusLatLng: [number, number] | null;
   routeKey: string;
   routePositions: [number, number][];
   onMapReady: (map: L.Map) => void;
@@ -85,15 +84,32 @@ function MapViewportController({
     onMapReady(map);
   }, [map, onMapReady]);
 
-  useEffect(() => {
-    map.invalidateSize();
+  const syncViewport = useCallback(() => {
+    map.invalidateSize({ pan: false });
     if (routePositions.length > 1) {
-      map.fitBounds(L.latLngBounds(routePositions), { maxZoom: 1.5, padding: [54, 54], animate: true });
+      map.fitBounds(L.latLngBounds(routePositions), { maxZoom: 2, padding: [48, 48], animate: true });
+    } else if (focusLatLng) {
+      map.setView(focusLatLng, Math.max(map.getZoom(), 0.35), { animate: true });
     } else {
-      map.fitBounds(imageBounds, { padding: [14, 14], animate: false });
+      map.fitBounds(imageBounds, { padding: [4, 4], animate: false });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imageBounds, imageUrl, map, routeKey]);
+  }, [focusLatLng?.[0], focusLatLng?.[1], imageBounds, imageUrl, isExpanded, map, routeKey]);
+
+  useEffect(() => {
+    syncViewport();
+    const timer = window.setTimeout(syncViewport, 120);
+    const container = map.getContainer();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => syncViewport());
+      observer.observe(container);
+    }
+    return () => {
+      window.clearTimeout(timer);
+      observer?.disconnect();
+    };
+  }, [map, syncViewport]);
 
   return null;
 }
@@ -104,8 +120,8 @@ export function MapCanvas({
   imageHeight,
   markers,
   route = [],
-  networkEdges = [],
   highlightedNodeId,
+  focusPoint = null,
   tall = false,
   onMapClick,
   onMarkerMove,
@@ -116,8 +132,8 @@ export function MapCanvas({
   imageHeight?: number | null;
   markers: MapMarkerView[];
   route?: MapRoutePoint[];
-  networkEdges?: NetworkEdgeView[];
   highlightedNodeId?: string;
+  focusPoint?: { x: number; y: number } | null;
   tall?: boolean;
   onMapClick?: (point: { x: number; y: number }) => void;
   onMarkerMove?: (markerId: string, point: { x: number; y: number }) => void;
@@ -125,7 +141,7 @@ export function MapCanvas({
 }) {
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
   const [leafletMap, setLeafletMap] = useState<L.Map | null>(null);
-  const [walkwaysOverride, setWalkwaysOverride] = useState<boolean | null>(null);
+  const [isExpanded, setIsExpanded] = useState(false);
 
   useEffect(() => {
     if (imageWidth && imageHeight) {
@@ -145,6 +161,15 @@ export function MapCanvas({
     };
   }, [imageHeight, imageUrl, imageWidth]);
 
+  useEffect(() => {
+    if (!isExpanded) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setIsExpanded(false);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isExpanded]);
+
   const effectiveWidth = imageWidth && imageWidth > 0 ? imageWidth : naturalSize?.width ?? MAP_BASE_WIDTH;
   const effectiveHeight = imageHeight && imageHeight > 0 ? imageHeight : naturalSize?.height ?? 700;
   const mapWidth = MAP_BASE_WIDTH;
@@ -158,7 +183,7 @@ export function MapCanvas({
     [mapHeight, mapWidth],
   );
   const maxPanBounds = useMemo<LatLngBoundsExpression>(
-    () => [[-mapHeight - 140, -140], [140, mapWidth + 140]],
+    () => [[-mapHeight - 160, -160], [160, mapWidth + 160]],
     [mapHeight, mapWidth],
   );
 
@@ -167,24 +192,34 @@ export function MapCanvas({
     [mapHeight, mapWidth],
   );
 
+  const focusLatLng = useMemo<[number, number] | null>(
+    () => (focusPoint ? toLatLng(focusPoint.x, focusPoint.y) : null),
+    [focusPoint, toLatLng],
+  );
+
   const routePositions = useMemo<[number, number][]>(
     () => route.map((point) => toLatLng(point.x, point.y)),
     [route, toLatLng],
   );
   const routeKey = route.map((p) => `${p.id}:${p.x.toFixed(4)}:${p.y.toFixed(4)}`).join("|");
 
-  const walkwaysVisible = walkwaysOverride ?? (Boolean(onMapClick) || routePositions.length <= 1);
   const handleMapReady = useCallback((instance: L.Map) => {
     setLeafletMap(instance);
   }, []);
 
+  const frameClass = isExpanded
+    ? "map-frame map-frame-expanded"
+    : tall
+      ? "map-frame map-frame-tall"
+      : "map-frame";
+
   return (
-    <div className={tall ? "map-frame map-frame-tall" : "map-frame"}>
+    <div className={frameClass}>
       <div className="map-controls-overlay" role="toolbar" aria-label="Map controls">
         <button
           aria-label="Zoom in"
           className="map-control-btn"
-          onClick={() => leafletMap?.zoomIn(0.5)}
+          onClick={() => leafletMap?.zoomIn(0.4)}
           title="Zoom in"
           type="button"
         >
@@ -193,7 +228,7 @@ export function MapCanvas({
         <button
           aria-label="Zoom out"
           className="map-control-btn"
-          onClick={() => leafletMap?.zoomOut(0.5)}
+          onClick={() => leafletMap?.zoomOut(0.4)}
           title="Zoom out"
           type="button"
         >
@@ -202,24 +237,23 @@ export function MapCanvas({
         <button
           aria-label="Fit entire map"
           className="map-control-btn"
-          onClick={() => leafletMap?.fitBounds(imageBounds, { padding: [14, 14], animate: true })}
+          onClick={() => leafletMap?.fitBounds(imageBounds, { padding: [4, 4], animate: true })}
           title="Fit campus map"
           type="button"
         >
           <LocateFixed size={16} aria-hidden="true" />
         </button>
-        {networkEdges.length > 0 && (
-          <button
-            aria-pressed={walkwaysVisible}
-            className={walkwaysVisible ? "map-control-btn active" : "map-control-btn"}
-            onClick={() => setWalkwaysOverride(!walkwaysVisible)}
-            title={walkwaysVisible ? "Hide detected walkways" : "Show detected walkways"}
-            type="button"
-          >
-            <Route size={15} aria-hidden="true" />
-            <span>Paths</span>
-          </button>
-        )}
+        <button
+          aria-label={isExpanded ? "Exit full map view" : "Expand full map view"}
+          aria-pressed={isExpanded}
+          className={isExpanded ? "map-control-btn active" : "map-control-btn"}
+          onClick={() => setIsExpanded((prev) => !prev)}
+          title={isExpanded ? "Exit full view" : "Expand map"}
+          type="button"
+        >
+          {isExpanded ? <Minimize2 size={15} aria-hidden="true" /> : <Maximize2 size={15} aria-hidden="true" />}
+          <span>{isExpanded ? "Close" : "Full view"}</span>
+        </button>
       </div>
 
       <MapContainer
@@ -228,29 +262,23 @@ export function MapCanvas({
         crs={L.CRS.Simple}
         maxBounds={maxPanBounds}
         maxBoundsViscosity={0.75}
-        maxZoom={3}
-        minZoom={-2}
+        maxZoom={4}
+        minZoom={-3}
         scrollWheelZoom
         zoomControl={false}
-        zoomDelta={0.5}
-        zoomSnap={0.25}
+        zoomDelta={0.35}
+        zoomSnap={0}
       >
         <MapViewportController
+          focusLatLng={focusLatLng}
           imageBounds={imageBounds}
           imageUrl={imageUrl}
+          isExpanded={isExpanded}
           onMapReady={handleMapReady}
           routeKey={routeKey}
           routePositions={routePositions}
         />
         <ImageOverlay bounds={imageBounds} url={imageUrl} />
-
-        {walkwaysVisible && networkEdges.map((edge) => (
-          <Polyline
-            key={edge.id}
-            pathOptions={{ color: "#6B7280", dashArray: "6 6", opacity: 0.6, weight: 2.5 }}
-            positions={[toLatLng(edge.from.x, edge.from.y), toLatLng(edge.to.x, edge.to.y)]}
-          />
-        ))}
 
         {markers.map((marker) => {
           const position = toLatLng(marker.x, marker.y);

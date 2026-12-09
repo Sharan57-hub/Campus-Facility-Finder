@@ -3,11 +3,11 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { ArrowUpDown, Building2, DoorOpen, Heart, Layers, MapPin, Navigation, Search, X } from "lucide-react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Building2, DoorOpen, Heart, Layers, MapPin, Search, X } from "lucide-react";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/auth/AuthProvider";
 import { Button, Card, EmptyState, ErrorState, FormField, LoadingState, PageTitle, StatusBadge } from "@/components/ui";
-import { MapCanvas, type MapMarkerView } from "@/components/MapCanvas";
+import { MapCanvas } from "@/components/MapCanvas";
 import {
   computeRouteMetrics,
   describeRouteSteps,
@@ -17,9 +17,12 @@ import {
 } from "@/features/navigation/findRoute";
 import {
   buildLocationChoices,
-  buildNetworkEdges,
   computeCampusRoute,
 } from "@/features/navigation/planCampusRoute";
+import {
+  resolveVisitorNeedTarget,
+  VISITOR_NEEDS,
+} from "@/features/navigation/visitorNeeds";
 import { requireSupabase } from "@/lib/supabase";
 import {
   getBuildingDetails,
@@ -166,28 +169,46 @@ function CampusMapPanel({ campusId, mode }: { campusId: string; mode: "student" 
           imageUrl={data.imageUrl}
           imageWidth={data.map?.image_width}
           markers={data.markers}
+          tall
         />
       )}
     </Card>
   );
 }
 
+const NEED_CATEGORY_MAP: Partial<Record<string, string>> = {
+  food: "Dining",
+  parking: "Parking",
+  health: "Health",
+  library: "Library",
+  academics: "Academic",
+  sports: "Sports",
+};
+
 export function FacilitySearchPage({ visitor = false, mode = "student" }: { visitor?: boolean; mode?: "student" | "faculty" }) {
   const { campusId = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const campusBase = visitor ? `/campus/${campusId}` : `/app/${campusId}/${mode}`;
   const urlQuery = searchParams.get("q") ?? "";
-  const urlCategory = searchParams.get("category") ?? "All";
+  const urlNeed = searchParams.get("need") ?? "";
+  const urlCategory = searchParams.get("category") ?? (urlNeed ? (NEED_CATEGORY_MAP[urlNeed] ?? "All") : "All");
   const floorId = searchParams.get("floor") ?? "";
   const [query, setQuery] = useState(urlQuery);
   const [category, setCategory] = useState(urlCategory);
   const [page, setPage] = useState(0);
+  const activeNeedSpec = VISITOR_NEEDS.find((item) => item.key === urlNeed);
 
   useEffect(() => {
     setQuery(urlQuery);
     setCategory(urlCategory);
     setPage(0);
-  }, [urlQuery, urlCategory, floorId]);
+  }, [urlQuery, urlCategory, urlNeed, floorId]);
+
+  const buildingsQuery = useQuery({
+    queryKey: ["campus-buildings", campusId],
+    queryFn: () => listCampusBuildings(campusId),
+    enabled: Boolean(campusId),
+  });
 
   const queryResult = useQuery({
     queryKey: ["facility-search", campusId, urlQuery, category, floorId, page],
@@ -211,11 +232,37 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
     enabled: Boolean(campusId) && (Boolean(urlQuery.trim()) || Boolean(floorId) || category === "All" || category === "Academic"),
   });
   const categories = ["All", "Academic", "Library", "Dining", "Sports", "Health", "Parking"];
-  const hasFilters = Boolean(urlQuery.trim() || category !== "All" || floorId);
+  const hasFilters = Boolean(urlQuery.trim() || urlNeed || category !== "All" || floorId);
 
-  function applySearch(nextQuery: string, nextCategory: string, nextFloor = floorId) {
+  const matchedNeedBuildings = useMemo(() => {
+    if (!activeNeedSpec || !buildingsQuery.data?.length) return [];
+    const terms = [
+      ...activeNeedSpec.keywords,
+      ...activeNeedSpec.fallbackBuildingCodes.map((code) => code.toLowerCase()),
+    ];
+    return buildingsQuery.data.filter((building) => {
+      const hay = `${building.name} ${building.code ?? ""} ${building.description ?? ""}`.toLowerCase();
+      return terms.some((term) => hay.includes(term));
+    });
+  }, [activeNeedSpec, buildingsQuery.data]);
+
+  const displayedFacilities = useMemo(() => {
+    const items = queryResult.data?.items ?? [];
+    if (!activeNeedSpec || NEED_CATEGORY_MAP[activeNeedSpec.key]) return items;
+    const buildingIds = new Set(matchedNeedBuildings.map((b) => b.id));
+    const filtered = items.filter((item) => {
+      const hay = `${item.name} ${item.category} ${item.description ?? ""}`.toLowerCase();
+      const keywordMatch = activeNeedSpec.keywords.some((term) => hay.includes(term));
+      const buildingMatch = item.building_id ? buildingIds.has(item.building_id) : false;
+      return keywordMatch || buildingMatch;
+    });
+    return filtered.length > 0 ? filtered : items;
+  }, [activeNeedSpec, matchedNeedBuildings, queryResult.data?.items]);
+
+  function applySearch(nextQuery: string, nextCategory: string, nextFloor = floorId, nextNeed = "") {
     const next = new URLSearchParams();
     if (nextQuery.trim()) next.set("q", nextQuery.trim());
+    if (nextNeed) next.set("need", nextNeed);
     if (nextCategory && nextCategory !== "All") next.set("category", nextCategory);
     if (nextFloor) next.set("floor", nextFloor);
     setSearchParams(next);
@@ -226,26 +273,66 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
     <>
       <PageTitle
         eyebrow="REVA UNIVERSITY"
-        title="Search facilities & rooms"
-        description="Find a place by facility name, room number, building, floor, or category."
+        title={activeNeedSpec ? activeNeedSpec.label : "Search facilities & rooms"}
+        description={activeNeedSpec ? activeNeedSpec.description : "Find a place by facility name, room number, building, floor, or category."}
       />
       <Card>
-        <form className="search-panel" onSubmit={(event) => { event.preventDefault(); applySearch(query, category); }}>
+        <form className="search-panel" onSubmit={(event) => { event.preventDefault(); applySearch(query, category, floorId, ""); }}>
           <div className="inline-search"><Search size={16} /><input aria-label="Search facilities or room numbers" placeholder="Search by facility name, room number (e.g. E-204), or department" onChange={(event) => setQuery(event.target.value)} value={query} /><Button type="submit">Search</Button></div>
+          <div className="explorer-needs-row" aria-label="Quick campus needs">
+            {VISITOR_NEEDS.map((need) => (
+              <button
+                className={urlNeed === need.key ? "chip-btn active" : "chip-btn"}
+                key={need.key}
+                onClick={() => applySearch("", NEED_CATEGORY_MAP[need.key] ?? "All", "", need.key)}
+                type="button"
+              >
+                {need.shortLabel}
+              </button>
+            ))}
+          </div>
           <div className="filter-row">
             <label className="sr-only" htmlFor="facility-category">Category</label>
-            <select id="facility-category" onChange={(event) => { const nextCat = event.target.value; setCategory(nextCat); applySearch(query, nextCat); }} value={category}>
+            <select id="facility-category" onChange={(event) => { const nextCat = event.target.value; setCategory(nextCat); applySearch(query, nextCat, floorId, ""); }} value={category}>
               {categories.map((item) => <option key={item} value={item}>{item === "All" ? "All categories" : item}</option>)}
             </select>
             {hasFilters && (
-              <Button variant="secondary" onClick={() => { setCategory("All"); setQuery(""); applySearch("", "All", ""); }}>
+              <Button variant="secondary" onClick={() => { setCategory("All"); setQuery(""); applySearch("", "All", "", ""); }}>
                 Clear filters
               </Button>
             )}
           </div>
         </form>
       </Card>
-      {roomsQuery.data && roomsQuery.data.length > 0 && (
+      {activeNeedSpec && matchedNeedBuildings.length > 0 && (
+        <>
+          <div className="section-heading result-heading">
+            <h2>Recommended blocks for {activeNeedSpec.shortLabel}</h2>
+            <span className="muted">Click for floors, rooms &amp; block details</span>
+          </div>
+          <div className="result-grid">
+            {matchedNeedBuildings.map((building) => (
+              <Card className="facility-card" key={building.id}>
+                <div className="section-heading compact">
+                  <span className="category-badge">{building.code ?? "Block"}</span>
+                  <StatusBadge>{building.floorCount} floors</StatusBadge>
+                </div>
+                <h3>{building.name}</h3>
+                <p className="muted">{building.description ?? building.address ?? "Campus building"}</p>
+                <div className="meta-chips">
+                  {building.address && <span className="meta-chip"><MapPin size={13} /> {building.address}</span>}
+                  <span className="meta-chip"><DoorOpen size={13} /> {building.roomCount} rooms</span>
+                </div>
+                <div className="card-actions">
+                  <Button to={`${campusBase}/buildings/${building.id}`}>Building &amp; floor details</Button>
+                  <Button to={`${campusBase}/directions?destination=${building.id}`} variant="secondary">Get directions</Button>
+                </div>
+              </Card>
+            ))}
+          </div>
+        </>
+      )}
+      {roomsQuery.data && roomsQuery.data.length > 0 && !activeNeedSpec && (
         <>
           <div className="section-heading result-heading"><h2>Matching rooms ({roomsQuery.data.length})</h2><span className="muted">Sorted by room number</span></div>
           <div className="result-grid">
@@ -277,8 +364,8 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
       {queryResult.error && <ErrorState error={queryResult.error} />}
       {queryResult.data && (
         <>
-          <div className="section-heading result-heading"><h2>{queryResult.data.count} facilities found</h2><span className="muted">Sorted by name</span></div>
-          {!queryResult.data.items.length ? (
+          <div className="section-heading result-heading"><h2>{displayedFacilities.length} {activeNeedSpec ? "related facilities" : "facilities found"}</h2><span className="muted">Sorted by name</span></div>
+          {!displayedFacilities.length ? (
             <EmptyState
               title="No facilities found"
               description={
@@ -289,7 +376,7 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
             />
           ) : (
             <div className="result-grid">
-              {queryResult.data.items.map((facility) => (
+              {displayedFacilities.map((facility) => (
                 <Card className="facility-card" key={facility.id}>
                   <div className="section-heading compact">
                     <span className="category-badge">{facility.category}</span>
@@ -470,16 +557,16 @@ export function BuildingDetailsPage({ visitor = false, mode = "student" }: { vis
 
 export function CampusMapPage({ editor = false }: { editor?: boolean }) {
   const { campusId = "" } = useParams();
+  const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const requestedDestination = searchParams.get("destination") ?? "";
-  const [startId, setStartId] = useState("");
-  const [destinationId, setDestinationId] = useState("");
-  const [accessibleOnly, setAccessibleOnly] = useState(false);
-  const [landmarkQuery, setLandmarkQuery] = useState("");
-  const [route, setRoute] = useState<GraphNode[]>([]);
-  const [routeSource, setRouteSource] = useState<"graph" | "analysis" | null>(null);
-  const [planningRoute, setPlanningRoute] = useState(false);
-  const [routeError, setRouteError] = useState("");
+  const requestedNeed = searchParams.get("need") ?? "";
+  const requestedQuery = searchParams.get("q") ?? "";
+  const [selectedBuildingId, setSelectedBuildingId] = useState("");
+  const [activeNeed, setActiveNeed] = useState(requestedNeed);
+  const [needNotice, setNeedNotice] = useState("");
+  const [focusPoint, setFocusPoint] = useState<{ x: number; y: number } | null>(null);
   const { data, isLoading, error } = useQuery({
     queryKey: ["campus-map", campusId],
     queryFn: async () => {
@@ -495,23 +582,16 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
     queryFn: async () => {
       const client = requireSupabase();
       const [
-        { data: nodes, error: nodesError },
-        { data: edges, error: edgesError },
         { data: buildings, error: buildingsError },
         { data: facilities, error: facilitiesError },
       ] = await Promise.all([
-        client.from("route_nodes").select("*").eq("campus_id", campusId),
-        client.from("route_edges").select("*").eq("campus_id", campusId),
         client.from("buildings").select("id,name,code").eq("campus_id", campusId).eq("is_public", true).order("name"),
-        client.from("facilities").select("id,name,building_id").eq("campus_id", campusId).eq("is_public", true).order("name"),
+        client.from("facilities").select("id,name,category,building_id").eq("campus_id", campusId).eq("is_public", true).order("name"),
       ]);
-      if (nodesError) throw nodesError;
-      if (edgesError) throw edgesError;
       if (buildingsError) throw buildingsError;
       if (facilitiesError) throw facilitiesError;
       return {
-        nodes: nodes as GraphNode[],
-        edges: edges as RouteEdge[],
+        nodes: [] as GraphNode[],
         buildings,
         facilities,
       };
@@ -551,303 +631,176 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
   const locationChoices = useMemo(
     () =>
       buildLocationChoices(
-        graphQuery.data?.nodes ?? [],
+        [],
         graphQuery.data?.buildings ?? [],
         data?.markers ?? [],
       ),
-    [data?.markers, graphQuery.data?.buildings, graphQuery.data?.nodes],
+    [data?.markers, graphQuery.data?.buildings],
   );
-
-  const networkEdges = useMemo(
-    () => buildNetworkEdges(graphQuery.data?.nodes ?? [], graphQuery.data?.edges ?? []),
-    [graphQuery.data?.edges, graphQuery.data?.nodes],
-  );
-
-  const filteredChoices = useMemo(() => {
-    const term = landmarkQuery.trim().toLowerCase();
-    if (!term) return locationChoices;
-    return locationChoices.filter((choice) =>
-      (choice.label ?? choice.node_type).toLowerCase().includes(term),
-    );
-  }, [landmarkQuery, locationChoices]);
 
   const highlightedMarkerId = useMemo(() => {
-    const destNode = locationChoices.find((choice) => choice.id === destinationId);
-    if (!destNode || !data?.markers.length) return undefined;
-    const match = destNode.building_id
-      ? data.markers.find((marker) => marker.building_id === destNode.building_id)
-      : data.markers.find((marker) => Math.hypot(marker.x - destNode.x, marker.y - destNode.y) < 0.02);
-    return match?.id;
-  }, [data?.markers, destinationId, locationChoices]);
+    if (!selectedBuildingId || !data?.markers.length) return undefined;
+    return data.markers.find((marker) => marker.building_id === selectedBuildingId || marker.id === selectedBuildingId)?.id;
+  }, [data?.markers, selectedBuildingId]);
 
-  async function planDirections(chosenStartId: string, chosenDestinationId: string, onlyAccessible = accessibleOnly) {
-    if (!graphQuery.data || !chosenStartId || !chosenDestinationId) return;
-    setRouteError("");
-    setPlanningRoute(true);
-    try {
-      const result = await computeCampusRoute({
-        nodes: graphQuery.data.nodes,
-        edges: graphQuery.data.edges,
-        buildings: graphQuery.data.buildings,
-        markers: data?.markers ?? [],
-        locationChoices,
-        imageUrl: data?.imageUrl,
-        startId: chosenStartId,
-        destinationId: chosenDestinationId,
-        accessibleOnly: onlyAccessible,
-      });
-      setRoute(result.route);
-      setRouteSource(result.source);
-    } catch (err) {
-      setRoute([]);
-      setRouteSource(null);
-      setRouteError(err instanceof Error ? err.message : "Could not calculate directions.");
-    } finally {
-      setPlanningRoute(false);
+  function selectNeedOrQuery(term: string, markNeedKey = "") {
+    if (!graphQuery.data) return;
+    setActiveNeed(markNeedKey);
+    const matched = resolveVisitorNeedTarget(term, {
+      nodes: locationChoices,
+      buildings: graphQuery.data.buildings,
+      facilities: graphQuery.data.facilities,
+      markers: data?.markers,
+    });
+    if (!matched.nodeId) {
+      setNeedNotice(`No exact block match for “${term}”. Choose a block from the dropdown or zoom directly on the map.`);
+      return;
     }
+    const targetBuildingId = matched.matchedBuildingId ?? "";
+    setSelectedBuildingId(targetBuildingId || matched.nodeId);
+    const matchedMarker = targetBuildingId
+      ? data?.markers.find((m) => m.building_id === targetBuildingId)
+      : undefined;
+    const matchedChoice = locationChoices.find((c) => c.id === matched.nodeId);
+    if (matchedMarker) {
+      setFocusPoint({ x: matchedMarker.x, y: matchedMarker.y });
+    } else if (matchedChoice) {
+      setFocusPoint({ x: matchedChoice.x, y: matchedChoice.y });
+    }
+    setNeedNotice(matched.summary || "Location highlighted on campus map");
   }
 
   useEffect(() => {
-    if (editor || !graphQuery.data || !locationChoices.length) return;
-    const defaultStart = findDefaultStartNodeId(locationChoices);
-    if (!startId && defaultStart) {
-      setStartId(defaultStart);
-    }
+    if (editor || !graphQuery.data) return;
     if (requestedDestination) {
-      const resolvedDest = resolveDestinationNodeId(requestedDestination, locationChoices, {
-        markers: data?.markers,
-        buildings: graphQuery.data.buildings,
-        facilities: graphQuery.data.facilities,
-      });
-      if (resolvedDest && resolvedDest !== destinationId) {
-        setDestinationId(resolvedDest);
-        const activeStart = startId || defaultStart;
-        if (activeStart) {
-          void planDirections(activeStart, resolvedDest, accessibleOnly);
-        }
-      }
+      selectNeedOrQuery(requestedDestination);
+      return;
+    }
+    if (requestedNeed) {
+      selectNeedOrQuery(requestedNeed, requestedNeed);
+      return;
+    }
+    if (requestedQuery) {
+      selectNeedOrQuery(requestedQuery);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor, graphQuery.data, locationChoices, requestedDestination]);
-
-  function handleMarkerDestination(marker: MapMarkerView) {
-    if (!locationChoices.length) return;
-    const targetNodeId = resolveDestinationNodeId(marker.building_id ?? marker.label, locationChoices, {
-      markers: data?.markers,
-      buildings: graphQuery.data?.buildings,
-      facilities: graphQuery.data?.facilities,
-    });
-    const fallbackNode =
-      targetNodeId ||
-      locationChoices.reduce<GraphNode | null>((closest, item) => {
-        const dist = Math.hypot(item.x - marker.x, item.y - marker.y);
-        if (!closest) return item;
-        return dist < Math.hypot(closest.x - marker.x, closest.y - marker.y) ? item : closest;
-      }, null)?.id ||
-      "";
-    if (!fallbackNode) return;
-    setDestinationId(fallbackNode);
-    const activeStart = startId || findDefaultStartNodeId(locationChoices);
-    if (activeStart) {
-      if (!startId) setStartId(activeStart);
-      void planDirections(activeStart, fallbackNode, accessibleOnly);
-    }
-  }
-
-  const routeMetrics = useMemo(
-    () => computeRouteMetrics(route, graphQuery.data?.edges ?? []),
-    [graphQuery.data?.edges, route],
-  );
-  const routeSteps = useMemo(
-    () => describeRouteSteps(route, graphQuery.data?.edges ?? []),
-    [graphQuery.data?.edges, route],
-  );
+  }, [editor, graphQuery.data, data?.markers, requestedDestination, requestedNeed, requestedQuery]);
 
   if (isLoading) return <LoadingState label="Loading published campus map…" />;
   if (error) return <ErrorState error={error} />;
   if (!data?.imageUrl) return <EmptyState title="Campus map unavailable" description="A campus administrator must upload and publish a map before it can be viewed." />;
+
+  const directionsBase = location.pathname.replace(/\/map\/?$/, "/directions");
+
   return (
     <>
-      <PageTitle eyebrow="REVA UNIVERSITY" title={editor ? "Map management" : "Explore campus"} description={editor ? "Select the published map and manage location markers." : "Search blocks, click any marker on the map, or trace turn-by-turn walking directions."} />
-      {editor ? (
-        <Card>
+      <PageTitle
+        eyebrow="REVA UNIVERSITY"
+        title={editor ? "Map management" : "Explore campus"}
+        description={editor ? "Select the published map and manage location markers." : "View the campus map, zoom into any block, or pick what you need."}
+      />
+      <Card className="map-stage-card">
+        {editor ? (
           <div className="map-toolbar">
             <p className="muted">{data.map?.name}</p>
             <p className="form-note">Click the map to add a marker. Marker association and deletion can be managed from the marker list.</p>
             {savedMessage && <p className="alert alert-success" role="status">{savedMessage}</p>}
           </div>
-          <MapCanvas
-            imageHeight={data.map?.image_height}
-            imageUrl={data.imageUrl}
-            imageWidth={data.map?.image_width}
-            markers={data.markers}
-            onMapClick={(point) => saveMarker.mutate(point)}
-            tall
-          />
-          <MarkerList campusId={campusId} markers={data.markers} />
-        </Card>
-      ) : (
-        <div className="map-explorer-layout">
-          <Card className="map-explorer-panel">
-            <div className="section-heading compact">
-              <h2><Navigation size={18} aria-hidden="true" /> Directions &amp; search</h2>
-              {route.length > 0 && (
-                <button
-                  aria-label="Clear active route"
-                  className="icon-clear-btn"
-                  onClick={() => {
-                    setRoute([]);
-                    setRouteSource(null);
-                    setRouteError("");
-                  }}
-                  type="button"
+        ) : (
+          <div className="map-quickbar">
+            <div className="map-quickbar-top">
+              <div className="explorer-needs-row" aria-label="Quick campus needs">
+                {VISITOR_NEEDS.slice(0, 6).map((need) => (
+                  <button
+                    className={activeNeed === need.key ? "chip-btn active" : "chip-btn"}
+                    key={need.key}
+                    onClick={() => selectNeedOrQuery(need.key, need.key)}
+                    type="button"
+                  >
+                    {need.shortLabel}
+                  </button>
+                ))}
+              </div>
+              <div className="map-quickbar-controls">
+                {!!graphQuery.data?.buildings.length && (
+                  <select
+                    aria-label="Jump to campus block"
+                    className="compact-select"
+                    onChange={(event) => {
+                      const bId = event.target.value;
+                      setActiveNeed("");
+                      if (!bId) {
+                        setSelectedBuildingId("");
+                        setFocusPoint(null);
+                        setNeedNotice("");
+                        return;
+                      }
+                      const b = graphQuery.data.buildings.find((item) => item.id === bId);
+                      const marker = data.markers.find((m) => m.building_id === bId);
+                      setSelectedBuildingId(bId);
+                      setFocusPoint(marker ? { x: marker.x, y: marker.y } : null);
+                      setNeedNotice(b ? `${b.name}${b.code ? ` (${b.code})` : ""}` : "");
+                    }}
+                    value={selectedBuildingId}
+                  >
+                    <option value="">Jump to block…</option>
+                    {graphQuery.data.buildings.map((building) => (
+                      <option key={building.id} value={building.id}>
+                        {building.name}{building.code ? ` (${building.code})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {(selectedBuildingId || activeNeed || needNotice) && (
+                  <button
+                    aria-label="Reset map view"
+                    className="icon-clear-btn"
+                    onClick={() => {
+                      setSelectedBuildingId("");
+                      setActiveNeed("");
+                      setNeedNotice("");
+                      setFocusPoint(null);
+                    }}
+                    type="button"
+                  >
+                    <X size={14} aria-hidden="true" /> Reset
+                  </button>
+                )}
+                <Button
+                  to={selectedBuildingId ? `${directionsBase}?destination=${encodeURIComponent(selectedBuildingId)}` : directionsBase}
+                  variant="secondary"
                 >
-                  <X size={15} aria-hidden="true" /> Clear
-                </button>
-              )}
+                  Directions
+                </Button>
+              </div>
             </div>
-
-            <div className="map-search-box">
-              <Search size={16} aria-hidden="true" />
-              <input
-                aria-label="Filter campus blocks and facilities"
-                onChange={(event) => setLandmarkQuery(event.target.value)}
-                placeholder="Search a block or facility…"
-                value={landmarkQuery}
-              />
-            </div>
-
-            <form
-              className="explorer-route-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void planDirections(startId, destinationId, accessibleOnly);
-              }}
-            >
-              <FormField label="Start (A)">
-                <select onChange={(event) => setStartId(event.target.value)} required value={startId}>
-                  <option value="">Choose starting point</option>
-                  {locationChoices.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {node.label ?? node.node_type}
-                    </option>
-                  ))}
-                </select>
-              </FormField>
-
-              <div className="swap-row">
-                <button
-                  aria-label="Swap start and destination"
-                  className="swap-btn"
-                  disabled={!startId && !destinationId}
-                  onClick={() => {
-                    const prevStart = startId;
-                    const prevDest = destinationId;
-                    setStartId(prevDest);
-                    setDestinationId(prevStart);
-                    if (prevDest && prevStart) {
-                      void planDirections(prevDest, prevStart, accessibleOnly);
-                    }
-                  }}
-                  type="button"
-                >
-                  <ArrowUpDown size={14} aria-hidden="true" /> Swap
-                </button>
-              </div>
-
-              <FormField label="Destination (B)">
-                <select onChange={(event) => setDestinationId(event.target.value)} required value={destinationId}>
-                  <option value="">Choose destination block</option>
-                  {locationChoices.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {node.label ?? node.node_type}
-                    </option>
-                  ))}
-                </select>
-              </FormField>
-
-              <label className="checkbox-field">
-                <input
-                  checked={accessibleOnly}
-                  onChange={(event) => setAccessibleOnly(event.target.checked)}
-                  type="checkbox"
-                />
-                Accessible route only
-              </label>
-
-              <Button disabled={planningRoute || !startId || !destinationId} type="submit">
-                {planningRoute ? "Finding route…" : "Show directions"}
-              </Button>
-            </form>
-
-            {routeError && <ErrorState error={routeError} />}
-
-            {route.length > 0 && (
-              <div className="route-steps-card">
-                <div className="route-summary">
-                  <StatusBadge>
-                    {routeSource === "analysis" ? "Map path analysis" : "Campus walkway network"}
-                  </StatusBadge>
-                  <span className="meta-chip">{routeMetrics.totalMeters} m</span>
-                  <span className="meta-chip">{routeMetrics.estimatedMinutes} min walk</span>
-                </div>
-                <ol className="route-steps">
-                  {routeSteps.map((step, index) => (
-                    <li key={`${step.nodeId}-${index}`}>
-                      {index + 1}. {step.instruction}
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            )}
-
-            {filteredChoices.length > 0 && (
-              <div className="quick-landmarks">
-                <span className="eyebrow">Quick route destinations</span>
-                <div className="chip-row">
-                  {filteredChoices.slice(0, 10).map((choice) => (
-                    <button
-                      className={destinationId === choice.id ? "chip-btn active" : "chip-btn"}
-                      key={choice.id}
-                      onClick={() => {
-                        setDestinationId(choice.id);
-                        const activeStart = startId || findDefaultStartNodeId(locationChoices);
-                        if (activeStart) {
-                          if (!startId) setStartId(activeStart);
-                          void planDirections(activeStart, choice.id, accessibleOnly);
-                        }
-                      }}
-                      type="button"
-                    >
-                      {choice.label ?? choice.node_type}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </Card>
-
-          <Card className="map-stage-card">
-            <div className="map-toolbar">
-              <p className="muted">
-                <strong>{data.map?.name}</strong> — Click any pin to set destination, or use controls to zoom &amp; toggle paths.
+            {needNotice && (
+              <p className="need-notice" role="status">
+                {needNotice}
               </p>
-            </div>
-            <MapCanvas
-              highlightedNodeId={highlightedMarkerId}
-              imageHeight={data.map?.image_height}
-              imageUrl={data.imageUrl}
-              imageWidth={data.map?.image_width}
-              markers={data.markers}
-              networkEdges={networkEdges}
-              onSelectDestination={handleMarkerDestination}
-              route={route}
-              tall
-            />
-          </Card>
-        </div>
-      )}
-      <Card><h2>Map legend</h2><div className="legend-row"><span>Academic</span><span>Library</span><span>Dining</span><span>Sports</span><span>Health</span><span>Parking</span><span>Entrance</span><span>Walking path</span></div></Card>
+            )}
+          </div>
+        )}
+        <MapCanvas
+          focusPoint={focusPoint}
+          highlightedNodeId={highlightedMarkerId}
+          imageHeight={data.map?.image_height}
+          imageUrl={data.imageUrl}
+          imageWidth={data.map?.image_width}
+          markers={data.markers}
+          onMapClick={editor ? (point) => saveMarker.mutate(point) : undefined}
+          onSelectDestination={!editor ? (marker) => {
+            if (marker.building_id) {
+              navigate(`${directionsBase}?destination=${encodeURIComponent(marker.building_id)}`);
+            } else {
+              navigate(directionsBase);
+            }
+          } : undefined}
+          tall
+        />
+        {editor && <MarkerList campusId={campusId} markers={data.markers} />}
+      </Card>
+      <Card><h2>Map legend</h2><div className="legend-row"><span>Academic</span><span>Library</span><span>Dining</span><span>Sports</span><span>Health</span><span>Parking</span><span>Entrance</span></div></Card>
     </>
   );
 }
@@ -882,7 +835,7 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
   const [destinationId, setDestinationId] = useState("");
   const [accessibleOnly, setAccessibleOnly] = useState(false);
   const [route, setRoute] = useState<GraphNode[]>([]);
-  const [routeSource, setRouteSource] = useState<"graph" | "analysis" | null>(null);
+  const [routeSource, setRouteSource] = useState<"graph" | "direct" | null>(null);
   const [analyzingFallback, setAnalyzingFallback] = useState(false);
   const [errorText, setErrorText] = useState("");
   const data = useQuery({
@@ -898,7 +851,7 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
         client.from("route_nodes").select("*").eq("campus_id", campusId),
         client.from("route_edges").select("*").eq("campus_id", campusId),
         client.from("buildings").select("id,name,code").eq("campus_id", campusId).eq("is_public", true).order("name"),
-        client.from("facilities").select("id,name,building_id").eq("campus_id", campusId).eq("is_public", true).order("name"),
+        client.from("facilities").select("id,name,category,building_id").eq("campus_id", campusId).eq("is_public", true).order("name"),
       ]);
       if (nodesError) throw nodesError;
       if (edgesError) throw edgesError;
@@ -935,11 +888,6 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
     [data.data?.buildings, data.data?.nodes, markerQuery.data?.markers],
   );
 
-  const networkEdges = useMemo(
-    () => buildNetworkEdges(data.data?.nodes ?? [], data.data?.edges ?? []),
-    [data.data?.edges, data.data?.nodes],
-  );
-
   async function processRoute(chosenStartId: string, chosenDestinationId: string, onlyAccessible = accessibleOnly) {
     setErrorText("");
     if (!data.data) {
@@ -952,10 +900,7 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
       const result = await computeCampusRoute({
         nodes: data.data.nodes,
         edges: data.data.edges,
-        buildings: data.data.buildings,
-        markers: markerQuery.data?.markers ?? [],
         locationChoices,
-        imageUrl: markerQuery.data?.imageUrl,
         startId: chosenStartId,
         destinationId: chosenDestinationId,
         accessibleOnly: onlyAccessible,
@@ -1037,7 +982,7 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
         {route.length > 0 && (
           <div className="route-summary">
             <StatusBadge>
-              {routeSource === "analysis" ? "Processed via map analysis" : "Published route network"}
+              {routeSource === "graph" ? "Campus route network" : "Direct route"}
             </StatusBadge>
             <span className="meta-chip">Distance: {routeMetrics.totalMeters} m</span>
             <span className="meta-chip">Est. walk: {routeMetrics.estimatedMinutes} min</span>
@@ -1050,7 +995,6 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
             imageUrl={markerQuery.data.imageUrl}
             imageWidth={markerQuery.data.map?.image_width}
             markers={markerQuery.data.markers}
-            networkEdges={networkEdges}
             route={route}
             tall
           />

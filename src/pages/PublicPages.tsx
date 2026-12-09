@@ -7,6 +7,7 @@ import { z } from "zod";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/auth/AuthProvider";
 import { Button, Card, EmptyState, ErrorState, FormField, LoadingState, PageTitle } from "@/components/ui";
+import { VISITOR_NEEDS } from "@/features/navigation/visitorNeeds";
 import { useSelectedEntryRole } from "@/lib/roleSelection";
 import { requireSupabase } from "@/lib/supabase";
 import { listPublicCampuses } from "@/services/campus";
@@ -59,6 +60,9 @@ export function HomePage() {
     queryFn: listPublicCampuses,
     enabled: selectedRole !== null,
   });
+  const primaryCampus = campuses?.[0];
+  const primaryMapPath = primaryCampus ? `/campus/${primaryCampus.id}/map` : "/map";
+  const primaryPlacesPath = primaryCampus ? `/campus/${primaryCampus.id}/facilities` : "/facilities";
 
   if (selectedRole === null) {
     return (
@@ -161,29 +165,59 @@ export function HomePage() {
             className="hero-search"
             onSubmit={(event) => {
               event.preventDefault();
-              navigate(`/map?q=${encodeURIComponent(searchText.trim())}`);
+              const trimmed = searchText.trim();
+              navigate(trimmed ? `${primaryPlacesPath}?q=${encodeURIComponent(trimmed)}` : primaryPlacesPath);
             }}
           >
             <img alt="" className="hero-search-icon" src={searchIcon} />
             <input
-              aria-label="Search a campus facility"
+              aria-label="Search a building, admissions, food, or washrooms"
               onChange={(event) => setSearchText(event.target.value)}
-              placeholder="Try “library”, “E-204”, or “parking”"
+              placeholder="Try “admissions”, “food”, “washrooms”, or “library”"
               value={searchText}
             />
             <Button type="submit">Search</Button>
           </form>
           <div className="hero-actions">
-            <Button to="/map" icon={<img alt="" className="button-icon" src={mapIcon} />}>Explore Campus</Button>
+            <Button to={primaryMapPath} icon={<img alt="" className="button-icon" src={mapIcon} />}>Explore Campus</Button>
             <span className="hero-access-note">No login needed</span>
+          </div>
+          <div className="hero-suggestions" aria-label="Popular visitor destinations">
+            <span className="hero-suggestions-label">Quick needs:</span>
+            {VISITOR_NEEDS.slice(0, 6).map((need) => (
+              <Link className="need-pill" key={need.key} to={`${primaryPlacesPath}?need=${need.key}`}>
+                {need.shortLabel}
+              </Link>
+            ))}
           </div>
         </div>
         <CampusArtwork />
       </section>
+      <section className="section-wrap pale-section">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">VISITOR ESSENTIALS</p>
+            <h2>What do you need right now?</h2>
+          </div>
+          <Link className="text-link" to={primaryPlacesPath}>Browse all places <img alt="" className="arrow-icon" src={arrowIcon} /></Link>
+        </div>
+        <div className="need-grid">
+          {VISITOR_NEEDS.map((need) => (
+            <Link className="need-card" key={need.key} to={`${primaryPlacesPath}?need=${need.key}`}>
+              <span className="icon-tile"><Building2 size={18} aria-hidden="true" /></span>
+              <div>
+                <strong>{need.label}</strong>
+                <p>{need.description}</p>
+              </div>
+              <span className="need-card-cta">View place details →</span>
+            </Link>
+          ))}
+        </div>
+      </section>
       <section className="section-wrap">
         <div className="section-heading">
           <div><p className="eyebrow">START HERE</p><h2>Choose a campus</h2></div>
-          <Link className="text-link" to="/map">Explore campus <img alt="" className="arrow-icon" src={arrowIcon} /></Link>
+          <Link className="text-link" to={primaryMapPath}>Explore campus <img alt="" className="arrow-icon" src={arrowIcon} /></Link>
         </div>
         {isLoading ? <LoadingState label="Loading public campuses…" /> : null}
         {error ? <ErrorState error={error} /> : null}
@@ -203,7 +237,7 @@ export function HomePage() {
       </section>
       <section className="section-wrap pale-section">
         <p className="eyebrow">CAMPUS DIRECTORY</p>
-        <h2>What are you looking for?</h2>
+        <h2>Browse facilities by category</h2>
         <div className="category-grid">
           <CategoryItem icon={buildingIcon} label="Academics" to="/map?category=Academic" />
           <CategoryItem icon={bookIcon} label="Libraries" to="/map?category=Library" />
@@ -561,14 +595,19 @@ export function ResetPasswordPage() {
 export function MapEntryPage() {
   const { data: campuses, isLoading, error } = useQuery({ queryKey: ["public-campuses"], queryFn: listPublicCampuses });
   const searchParams = new URLSearchParams(window.location.search);
+  const need = searchParams.get("need")?.trim() ?? "";
   const search = searchParams.get("q")?.trim() ?? "";
   const category = searchParams.get("category")?.trim() ?? "";
-  const suffix = new URLSearchParams();
-  if (search) suffix.set("q", search);
-  if (category) suffix.set("category", category);
+  const placeParams = new URLSearchParams();
+  if (need) placeParams.set("need", need);
+  if (search) placeParams.set("q", search);
+  if (category) placeParams.set("category", category);
+
   if (campuses?.length === 1) {
     const campus = campuses[0];
-    const target = suffix.size ? `/campus/${campus.id}/facilities?${suffix.toString()}` : `/campus/${campus.id}/map`;
+    const target = placeParams.size
+      ? `/campus/${campus.id}/facilities?${placeParams.toString()}`
+      : `/campus/${campus.id}/map`;
     return <Navigate replace to={target} />;
   }
   return (
@@ -579,7 +618,21 @@ export function MapEntryPage() {
         {error && <ErrorState error={error} />}
         {!isLoading && !error && !campuses?.length && <EmptyState title="No public campuses yet" description="Ask a campus administrator to publish campus information." />}
         <div className="campus-grid">
-          {campuses?.map((campus) => <Card key={campus.id}><h2>{campus.name}</h2><p>{campus.description}</p><Button to={suffix.size ? `/campus/${campus.id}/facilities?${suffix.toString()}` : `/campus/${campus.id}/map`}>{suffix.size ? "Browse this campus" : "Open campus map"}</Button></Card>)}
+          {campuses?.map((campus) => (
+            <Card key={campus.id}>
+              <h2>{campus.name}</h2>
+              <p>{campus.description}</p>
+              <Button
+                to={
+                  placeParams.size
+                    ? `/campus/${campus.id}/facilities?${placeParams.toString()}`
+                    : `/campus/${campus.id}/map`
+                }
+              >
+                {placeParams.size ? "View place details" : "Open campus map"}
+              </Button>
+            </Card>
+          ))}
         </div>
       </section>
     </PublicLayout>
