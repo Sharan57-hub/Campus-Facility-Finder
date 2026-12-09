@@ -148,6 +148,7 @@ describe("MapManagementPage", () => {
 
     await screen.findByText("Nodes (1)");
     expect(screen.getByText("Main Gate")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Node type")).not.toBeInTheDocument();
     expect(screen.queryByText("Connect route nodes")).not.toBeInTheDocument();
 
     await user.type(screen.getByLabelText("Node name (optional)"), "Library");

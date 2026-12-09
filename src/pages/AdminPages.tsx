@@ -647,7 +647,6 @@ export function MapManagementPage() {
   const [selectedMapId, setSelectedMapId] = useState("");
   const [mapType, setMapType] = useState<"outdoor" | "floor">("outdoor");
   const [floorId, setFloorId] = useState("");
-  const [routeNodeType, setRouteNodeType] = useState<"entrance" | "junction" | "room" | "elevator" | "stairs" | "other">("entrance");
   const [routeNodeLabel, setRouteNodeLabel] = useState("");
   const [message, setMessage] = useState("");
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -811,7 +810,7 @@ export function MapManagementPage() {
         floor_id: selectedMap.floor_id,
         marker_id: null,
         label: routeNodeLabel.trim() || `Node ${nextIndex}`,
-        node_type: routeNodeType,
+        node_type: "entrance",
         x: Math.max(0, Math.min(1, point.x)),
         y: Math.max(0, Math.min(1, point.y)),
       });
@@ -997,13 +996,6 @@ export function MapManagementPage() {
                   value={routeNodeLabel}
                 />
               </FormField>
-              <FormField label="Node type">
-                <select onChange={(event) => setRouteNodeType(event.target.value as typeof routeNodeType)} value={routeNodeType}>
-                  {["entrance", "junction", "room", "elevator", "stairs", "other"].map((item) => (
-                    <option key={item} value={item}>{item}</option>
-                  ))}
-                </select>
-              </FormField>
             </div>
             <p className="muted simple-map-hint">
               Click anywhere on the map to add a node. Drag a node to move it, or click a node on the map to delete it.
@@ -1043,7 +1035,7 @@ export function MapManagementPage() {
               {routeNodes.data?.map((node) => (
                 <div className="list-row" key={node.id}>
                   <span>
-                    <strong>{node.label ?? node.node_type}</strong> · {node.node_type} · {Math.round(node.x * 100)}%, {Math.round(node.y * 100)}%
+                    <strong>{node.label ?? "Node"}</strong> · {Math.round(node.x * 100)}%, {Math.round(node.y * 100)}%
                   </span>
                   <Button
                     disabled={removeNode.isPending}
