@@ -3,7 +3,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { Building2, DoorOpen, Heart, Layers, MapPin, Search, X } from "lucide-react";
+import { ArrowLeftRight, Building2, DoorOpen, Heart, Layers, MapPin, Search, Sparkles, X } from "lucide-react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/auth/AuthProvider";
 import { Button, Card, EmptyState, ErrorState, FormField, LoadingState, PageTitle, StatusBadge } from "@/components/ui";
@@ -18,6 +18,7 @@ import {
 import {
   buildLocationChoices,
   computeCampusRoute,
+  type RouteSource,
 } from "@/features/navigation/planCampusRoute";
 import {
   resolveVisitorNeedTarget,
@@ -646,7 +647,6 @@ export function BuildingDetailsPage({ visitor = false, mode = "student" }: { vis
 
 export function CampusMapPage({ editor = false }: { editor?: boolean }) {
   const { campusId = "" } = useParams();
-  const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const requestedDestination = searchParams.get("destination") ?? "";
@@ -656,6 +656,12 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
   const [activeNeed, setActiveNeed] = useState(requestedNeed);
   const [needNotice, setNeedNotice] = useState("");
   const [focusPoint, setFocusPoint] = useState<{ x: number; y: number } | null>(null);
+  const [fromId, setFromId] = useState("");
+  const [toId, setToId] = useState("");
+  const [activeRoute, setActiveRoute] = useState<GraphNode[]>([]);
+  const [routeSource, setRouteSource] = useState<RouteSource | null>(null);
+  const [analyzingPath, setAnalyzingPath] = useState(false);
+  const [pathError, setPathError] = useState("");
   const { data, isLoading, error } = useQuery({
     queryKey: ["campus-map", campusId],
     queryFn: async () => {
@@ -686,8 +692,18 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
       ]);
       if (buildingsError) throw buildingsError;
       if (facilitiesError) throw facilitiesError;
+      let edges: RouteEdge[] = [];
+      try {
+        const edgeRes = await client.from("route_edges").select("*").eq("campus_id", campusId);
+        if (Array.isArray(edgeRes?.data)) {
+          edges = edgeRes.data as RouteEdge[];
+        }
+      } catch {
+        edges = [];
+      }
       return {
         nodes: [] as GraphNode[],
+        edges,
         buildings,
         facilities,
       };
@@ -759,11 +775,62 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
   const mapNodes = useMemo(() => data?.nodes ?? [], [data?.nodes]);
   const hasMapNodes = mapNodes.length > 0;
 
+  useEffect(() => {
+    if (editor || !locationChoices.length || fromId) return;
+    const defaultStart = findDefaultStartNodeId(locationChoices);
+    if (defaultStart) setFromId(defaultStart);
+  }, [editor, fromId, locationChoices]);
+
+  async function runAiMapPath(startChoiceId: string, destChoiceId: string) {
+    setPathError("");
+    if (!startChoiceId || !destChoiceId) {
+      setPathError("Select both a starting location and a destination.");
+      return;
+    }
+    setAnalyzingPath(true);
+    try {
+      const result = await computeCampusRoute({
+        nodes: (mapNodes as GraphNode[]),
+        edges: graphQuery.data?.edges ?? [],
+        locationChoices,
+        startId: startChoiceId,
+        destinationId: destChoiceId,
+        accessibleOnly: false,
+        imageUrl: data?.imageUrl,
+      });
+      setActiveRoute(result.route);
+      setRouteSource(result.source);
+      const destChoice = locationChoices.find((c) => c.id === destChoiceId);
+      if (destChoice) {
+        setSelectedBuildingId(destChoice.building_id ?? destChoice.id);
+        setNeedNotice(
+          `${result.source === "ai-path" ? "AI Path Analysis" : "Route"} ready to ${destChoice.label ?? "destination"}`,
+        );
+      }
+    } catch (err) {
+      setActiveRoute([]);
+      setRouteSource(null);
+      setPathError(err instanceof Error ? err.message : "Could not analyze walking path.");
+    } finally {
+      setAnalyzingPath(false);
+    }
+  }
+
+  const mapRouteMetrics = useMemo(
+    () => computeRouteMetrics(activeRoute, graphQuery.data?.edges ?? []),
+    [activeRoute, graphQuery.data?.edges],
+  );
+  const mapRouteSteps = useMemo(
+    () => describeRouteSteps(activeRoute, graphQuery.data?.edges ?? []),
+    [activeRoute, graphQuery.data?.edges],
+  );
+
   function focusMapNode(node: (typeof mapNodes)[number]) {
     const updatedLabel = formatMapTimestamp(node.updated_at ?? node.created_at);
     const label = node.label ?? "Node";
     setActiveNeed(node.id);
     setSelectedBuildingId(node.id);
+    setToId(node.id);
     setFocusPoint({ x: node.x, y: node.y });
     setNeedNotice(`${label}${updatedLabel ? ` · Updated ${updatedLabel}` : ""}`);
   }
@@ -796,6 +863,7 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
     }
     const targetBuildingId = matched.matchedBuildingId ?? "";
     setSelectedBuildingId(targetBuildingId || matched.nodeId);
+    setToId(matched.nodeId);
     const matchedMarker = displayMarkers.find(
       (m) =>
         (targetBuildingId && m.building_id === targetBuildingId) ||
@@ -838,8 +906,123 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
       <PageTitle
         eyebrow="REVA UNIVERSITY"
         title={editor ? "Map management" : "Explore campus"}
-        description={editor ? "Select the published map and manage location markers." : "View the campus map, zoom into any block, or pick what you need."}
+        description={editor ? "Select the published map and manage location markers." : "Use AI path analysis on the map to get walking directions from one place to another."}
       />
+      <div className={editor ? "" : "map-explorer-layout"}>
+        {!editor && (
+          <Card className="map-explorer-panel">
+            <h2>
+              <Sparkles size={18} aria-hidden="true" /> AI Path Analysis
+            </h2>
+            <p className="muted">
+              Choose any two campus locations to trace an AI-analyzed walkable route on the map.
+            </p>
+            {locationChoices.length > 0 ? (
+              <form
+                className="explorer-route-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void runAiMapPath(fromId, toId);
+                }}
+              >
+                <FormField label="From (start)">
+                  <select
+                    aria-label="Starting place"
+                    onChange={(event) => setFromId(event.target.value)}
+                    required
+                    value={fromId}
+                  >
+                    <option value="">Select start location…</option>
+                    {locationChoices.map((choice) => (
+                      <option key={choice.id} value={choice.id}>
+                        {choice.label ?? choice.node_type}
+                      </option>
+                    ))}
+                  </select>
+                </FormField>
+                <div className="swap-row">
+                  <button
+                    aria-label="Swap start and destination"
+                    className="swap-btn"
+                    disabled={!fromId && !toId}
+                    onClick={() => {
+                      const prevFrom = fromId;
+                      setFromId(toId);
+                      setToId(prevFrom);
+                      if (toId && prevFrom) {
+                        void runAiMapPath(toId, prevFrom);
+                      }
+                    }}
+                    type="button"
+                  >
+                    <ArrowLeftRight size={13} aria-hidden="true" /> Swap
+                  </button>
+                </div>
+                <FormField label="To (destination)">
+                  <select
+                    aria-label="Destination place"
+                    onChange={(event) => setToId(event.target.value)}
+                    required
+                    value={toId}
+                  >
+                    <option value="">Select destination…</option>
+                    {locationChoices.map((choice) => (
+                      <option key={choice.id} value={choice.id}>
+                        {choice.label ?? choice.node_type}
+                      </option>
+                    ))}
+                  </select>
+                </FormField>
+                {pathError && <ErrorState error={pathError} />}
+                <div className="admin-choice-actions">
+                  <Button disabled={analyzingPath || !fromId || !toId} type="submit">
+                    {analyzingPath ? "Analyzing path…" : "Show AI directions"}
+                  </Button>
+                  {activeRoute.length > 0 && (
+                    <Button
+                      onClick={() => {
+                        setActiveRoute([]);
+                        setRouteSource(null);
+                        setPathError("");
+                      }}
+                      variant="secondary"
+                    >
+                      Clear path
+                    </Button>
+                  )}
+                </div>
+              </form>
+            ) : (
+              <p className="muted">Add map nodes or buildings to enable AI path analysis.</p>
+            )}
+
+            {analyzingPath && <LoadingState label="Analyzing map walkways…" />}
+
+            {activeRoute.length > 0 && (
+              <div className="route-steps-card">
+                <div className="route-summary">
+                  <StatusBadge>
+                    {routeSource === "ai-path"
+                      ? "AI Path Analysis"
+                      : routeSource === "graph"
+                        ? "Campus route network"
+                        : "Direct path"}
+                  </StatusBadge>
+                  <span className="meta-chip">{mapRouteMetrics.totalMeters} m</span>
+                  <span className="meta-chip">{mapRouteMetrics.estimatedMinutes} min walk</span>
+                </div>
+                <ol className="route-steps">
+                  {mapRouteSteps.map((step, index) => (
+                    <li key={`${step.nodeId}-${index}`}>
+                      {index + 1}. {step.instruction}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+          </Card>
+        )}
+
       <Card className="map-stage-card">
         {editor ? (
           <div className="map-toolbar">
@@ -969,13 +1152,23 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
           markers={displayMarkers}
           onMapClick={editor ? (point) => saveMarker.mutate(point) : undefined}
           onSelectDestination={!editor ? (marker) => {
-            const targetId = marker.building_id ?? (marker.id.startsWith("route:") ? marker.id.slice(6) : marker.id);
-            navigate(`${directionsBase}?destination=${encodeURIComponent(targetId)}`);
+            const rawId = marker.id.startsWith("route:") ? marker.id.slice(6) : marker.id;
+            const resolvedTarget =
+              locationChoices.find((c) => c.id === rawId || (marker.building_id && c.building_id === marker.building_id))?.id ??
+              rawId;
+            const startChoice = fromId || findDefaultStartNodeId(locationChoices);
+            setFromId(startChoice);
+            setToId(resolvedTarget);
+            if (startChoice) {
+              void runAiMapPath(startChoice, resolvedTarget);
+            }
           } : undefined}
+          route={activeRoute}
           tall
         />
         {editor && <MarkerList campusId={campusId} markers={data.markers} />}
       </Card>
+      </div>
       {!editor && (
         <Card className="map-updates-card">
           <div className="section-heading compact">
@@ -1024,7 +1217,18 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
                         </Button>
                       )}
                       <Button
-                        to={`${directionsBase}?destination=${encodeURIComponent(item.targetId)}`}
+                        onClick={() => {
+                          const startChoice = fromId || findDefaultStartNodeId(locationChoices);
+                          const destChoice =
+                            locationChoices.find(
+                              (c) => c.id === item.targetId || (item.buildingId && c.building_id === item.buildingId),
+                            )?.id ?? item.targetId;
+                          setFromId(startChoice);
+                          setToId(destChoice);
+                          if (startChoice) {
+                            void runAiMapPath(startChoice, destChoice);
+                          }
+                        }}
                         variant="secondary"
                       >
                         Directions
@@ -1076,7 +1280,7 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
   const [destinationId, setDestinationId] = useState("");
   const [accessibleOnly, setAccessibleOnly] = useState(false);
   const [route, setRoute] = useState<GraphNode[]>([]);
-  const [routeSource, setRouteSource] = useState<"graph" | "direct" | null>(null);
+  const [routeSource, setRouteSource] = useState<RouteSource | null>(null);
   const [analyzingFallback, setAnalyzingFallback] = useState(false);
   const [errorText, setErrorText] = useState("");
   const data = useQuery({
@@ -1156,6 +1360,7 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
         startId: chosenStartId,
         destinationId: chosenDestinationId,
         accessibleOnly: onlyAccessible,
+        imageUrl: markerQuery.data?.imageUrl,
       });
       setRoute(result.route);
       setRouteSource(result.source);
@@ -1234,7 +1439,11 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
         {route.length > 0 && (
           <div className="route-summary">
             <StatusBadge>
-              {routeSource === "graph" ? "Campus route network" : "Direct route"}
+              {routeSource === "ai-path"
+                ? "AI Path Analysis"
+                : routeSource === "graph"
+                  ? "Campus route network"
+                  : "Direct route"}
             </StatusBadge>
             <span className="meta-chip">Distance: {routeMetrics.totalMeters} m</span>
             <span className="meta-chip">Est. walk: {routeMetrics.estimatedMinutes} min</span>

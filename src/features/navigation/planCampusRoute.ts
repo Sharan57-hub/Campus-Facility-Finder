@@ -1,8 +1,14 @@
+import {
+  computeAiWalkablePathFromUrl,
+  findWalkableGridPath,
+  type CachedWalkableGrid,
+} from "@/features/navigation/analyzeMap";
 import { findShortestRoute, type GraphNode } from "@/features/navigation/findRoute";
 import type { RouteEdge } from "@/types/database";
 
 export type BuildingSummary = { id: string; name: string; code: string | null };
 export type MarkerLocation = { x: number; y: number; building_id?: string | null };
+export type RouteSource = "graph" | "ai-path" | "direct";
 
 export function buildLocationChoices(
   savedNodes: GraphNode[],
@@ -48,7 +54,9 @@ export async function computeCampusRoute(params: {
   startId: string;
   destinationId: string;
   accessibleOnly: boolean;
-}): Promise<{ route: GraphNode[]; source: "graph" | "direct" }> {
+  imageUrl?: string | null;
+  walkableGrid?: CachedWalkableGrid | null;
+}): Promise<{ route: GraphNode[]; source: RouteSource }> {
   const {
     nodes,
     edges,
@@ -56,9 +64,21 @@ export async function computeCampusRoute(params: {
     startId,
     destinationId,
     accessibleOnly,
+    imageUrl,
+    walkableGrid,
   } = params;
 
+  const startNode = locationChoices.find((item) => item.id === startId);
+  const destNode = locationChoices.find((item) => item.id === destinationId);
+  if (!startNode || !destNode) {
+    throw new Error("Choose a valid starting point and destination block.");
+  }
+  if (startId === destinationId) {
+    return { route: [startNode], source: "graph" };
+  }
+
   const canUseSavedGraph =
+    edges.length > 0 &&
     !startId.startsWith("building:") &&
     !destinationId.startsWith("building:") &&
     nodes.some((node) => node.id === startId) &&
@@ -79,10 +99,42 @@ export async function computeCampusRoute(params: {
     }
   }
 
-  const startNode = locationChoices.find((item) => item.id === startId);
-  const destNode = locationChoices.find((item) => item.id === destinationId);
-  if (!startNode || !destNode) {
-    throw new Error("Choose a valid starting point and destination block.");
+  if (walkableGrid || imageUrl) {
+    try {
+      const points = walkableGrid
+        ? findWalkableGridPath(
+            walkableGrid.walkableMask,
+            walkableGrid.width,
+            walkableGrid.height,
+            { x: startNode.x, y: startNode.y },
+            { x: destNode.x, y: destNode.y },
+            walkableGrid.clearance,
+          )
+        : (
+            await computeAiWalkablePathFromUrl({
+              imageUrl: imageUrl!,
+              from: { x: startNode.x, y: startNode.y },
+              to: { x: destNode.x, y: destNode.y },
+            })
+          ).points;
+
+      if (points.length >= 2) {
+        const intermediate: GraphNode[] = points.slice(1, -1).map((pt, index) => ({
+          id: `ai-path-step-${index + 1}`,
+          x: pt.x,
+          y: pt.y,
+          label: `Walkway waypoint ${index + 1}`,
+          node_type: "junction",
+          building_id: null,
+        }));
+        return {
+          route: [startNode, ...intermediate, destNode],
+          source: "ai-path",
+        };
+      }
+    } catch {
+      // Fall back cleanly to direct path when image pixels cannot be sampled
+    }
   }
 
   return { route: [startNode, destNode], source: "direct" };

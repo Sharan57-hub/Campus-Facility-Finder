@@ -328,6 +328,15 @@ function detectMainEntrance(
   };
 }
 
+function getEdgeDistanceRatio(gx: number, gy: number, width: number, height: number): number {
+  const rx = Math.min(gx, width - 1 - gx) / Math.max(1, width - 1);
+  const ry = Math.min(gy, height - 1 - gy) / Math.max(1, height - 1);
+  return Math.min(rx, ry);
+}
+
+const BOUNDARY_BLOCK_RATIO = 0.055;
+const BOUNDARY_PENALTY_RATIO = 0.085;
+
 function buildClearancePenalty(
   walkableMask: Uint8Array,
   width: number,
@@ -341,12 +350,21 @@ function buildClearancePenalty(
       clearance[i] = 18;
       continue;
     }
+    const gx = i % width;
+    const gy = Math.floor(i / width);
+    const edgeDist = getEdgeDistanceRatio(gx, gy, width, height);
+    if (edgeDist < BOUNDARY_BLOCK_RATIO) {
+      clearance[i] = 28;
+      continue;
+    }
+    if (edgeDist < BOUNDARY_PENALTY_RATIO) {
+      clearance[i] = 16;
+      continue;
+    }
     if (grassMask?.[i] === 1) {
       clearance[i] = 4.5;
       continue;
     }
-    const gx = i % width;
-    const gy = Math.floor(i / width);
     let touchesWall = false;
     for (let dy = -1; dy <= 1 && !touchesWall; dy += 1) {
       for (let dx = -1; dx <= 1; dx += 1) {
@@ -363,6 +381,30 @@ function buildClearancePenalty(
     clearance[i] = touchesWall ? 1.55 : 1.0;
   }
   return clearance;
+}
+
+function buildInteriorWalkableMask(
+  walkableMask: Uint8Array,
+  width: number,
+  height: number,
+  start: GridPoint,
+  goal: GridPoint,
+): Uint8Array {
+  const mask = new Uint8Array(walkableMask);
+  const entryRadius = Math.max(3, Math.ceil(Math.min(width, height) * 0.08));
+  for (let gy = 0; gy < height; gy += 1) {
+    for (let gx = 0; gx < width; gx += 1) {
+      const idx = gy * width + gx;
+      if (mask[idx] !== 1) continue;
+      if (getEdgeDistanceRatio(gx, gy, width, height) >= BOUNDARY_BLOCK_RATIO) continue;
+      const nearStart = Math.hypot(gx - start.gx, gy - start.gy) <= entryRadius;
+      const nearGoal = Math.hypot(gx - goal.gx, gy - goal.gy) <= entryRadius;
+      if (!nearStart && !nearGoal) {
+        mask[idx] = 0;
+      }
+    }
+  }
+  return mask;
 }
 
 const GRID_DIRECTIONS = [
@@ -473,10 +515,12 @@ export function findWalkableGridPath(
   }
 
   const costMultiplier = clearance ?? buildClearancePenalty(walkableMask, width, height);
+  const interiorMask = buildInteriorWalkableMask(walkableMask, width, height, start, goal);
   const startIdx = start.gy * width + start.gx;
   const goalIdx = goal.gy * width + goal.gx;
 
   const cameFrom =
+    runGridAStar(interiorMask, costMultiplier, width, height, start, goal, false) ??
     runGridAStar(walkableMask, costMultiplier, width, height, start, goal, false) ??
     runGridAStar(walkableMask, costMultiplier, width, height, start, goal, true);
 
@@ -826,25 +870,92 @@ export async function loadPixelGridFromBlob(
   }
 }
 
+export type CachedWalkableGrid = {
+  width: number;
+  height: number;
+  walkableMask: Uint8Array;
+  clearance: Float32Array;
+  walkableRatio: number;
+};
+
+const walkableGridCache = new Map<string, CachedWalkableGrid>();
+
+export function clearWalkableGridCache() {
+  walkableGridCache.clear();
+}
+
+export async function loadWalkableGridFromUrl(
+  imageUrl: string,
+  maxDim = 240,
+): Promise<CachedWalkableGrid> {
+  const cached = walkableGridCache.get(imageUrl);
+  if (cached) return cached;
+
+  const { grid } = await loadPixelGridFromUrl(imageUrl, maxDim);
+  const { walkableMask, grassMask, walkableRatio } = classifyGrid(grid);
+  const clearance = buildClearancePenalty(walkableMask, grid.width, grid.height, grassMask);
+
+  const entry: CachedWalkableGrid = {
+    width: grid.width,
+    height: grid.height,
+    walkableMask,
+    clearance,
+    walkableRatio,
+  };
+  walkableGridCache.set(imageUrl, entry);
+  return entry;
+}
+
+export async function computeAiWalkablePathFromUrl(params: {
+  imageUrl: string;
+  from: { x: number; y: number };
+  to: { x: number; y: number };
+  maxDim?: number;
+}): Promise<{ points: Array<{ x: number; y: number }>; walkableRatio: number }> {
+  const grid = await loadWalkableGridFromUrl(params.imageUrl, params.maxDim ?? 240);
+  const points = findWalkableGridPath(
+    grid.walkableMask,
+    grid.width,
+    grid.height,
+    params.from,
+    params.to,
+    grid.clearance,
+  );
+  return { points, walkableRatio: grid.walkableRatio };
+}
+
 export async function loadPixelGridFromUrl(
   imageUrl: string,
   maxDim = 220,
 ): Promise<{ grid: PixelGrid; width: number; height: number }> {
+  const controller = new AbortController();
+  const fetchTimeout = window.setTimeout(() => controller.abort(), 5000);
   try {
-    const response = await fetch(imageUrl);
+    const response = await fetch(imageUrl, { signal: controller.signal });
     if (response.ok) {
       const blob = await response.blob();
       return await loadPixelGridFromBlob(blob, maxDim);
     }
   } catch {
     // Fall back to CORS-enabled HTMLImageElement below
+  } finally {
+    window.clearTimeout(fetchTimeout);
   }
 
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const element = new Image();
+    const timer = window.setTimeout(() => {
+      reject(new Error("Timed out loading map image for analysis."));
+    }, 5000);
     element.crossOrigin = "anonymous";
-    element.onload = () => resolve(element);
-    element.onerror = () => reject(new Error("Could not load map image for analysis."));
+    element.onload = () => {
+      window.clearTimeout(timer);
+      resolve(element);
+    };
+    element.onerror = () => {
+      window.clearTimeout(timer);
+      reject(new Error("Could not load map image for analysis."));
+    };
     element.src = imageUrl;
   });
   return sampleSourceToGrid(img, img.naturalWidth, img.naturalHeight, maxDim);

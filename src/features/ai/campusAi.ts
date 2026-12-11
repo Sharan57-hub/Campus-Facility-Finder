@@ -7,7 +7,7 @@ import {
 } from "@/features/navigation/findRoute";
 import { buildLocationChoices, computeCampusRoute } from "@/features/navigation/planCampusRoute";
 import { resolveVisitorNeedTarget, VISITOR_NEEDS } from "@/features/navigation/visitorNeeds";
-import { getCampusMap, listMapMarkers, listMapNodes, listPublicCampuses } from "@/services/campus";
+import { getCampusMap, getMapImageUrl, listMapMarkers, listMapNodes, listPublicCampuses } from "@/services/campus";
 import { requireSupabase, supabase } from "@/lib/supabase";
 import type { RouteEdge } from "@/types/database";
 
@@ -20,6 +20,7 @@ export type AiActionLink = {
 export type AiContextData = {
   campusId: string;
   campusName: string;
+  mapImageUrl?: string | null;
   buildings: Array<{ id: string; name: string; code: string | null; description: string | null; address: string | null }>;
   facilities: Array<{ id: string; name: string; category: string; description: string | null; availability: string; building_id: string | null; floor_id: string | null }>;
   rooms: Array<{ id: string; name: string; code: string; department: string | null; building_id: string; floor_id: string }>;
@@ -80,13 +81,18 @@ export async function loadAiCampusContext(explicitCampusId?: string): Promise<Ai
     getCampusMap(campusId),
   ]);
 
-  const [markers, nodes] = publishedMap
-    ? await Promise.all([listMapMarkers(publishedMap.id), listMapNodes(publishedMap.id)])
-    : [[], []];
+  const [markers, nodes, mapImageUrl] = publishedMap
+    ? await Promise.all([
+        listMapMarkers(publishedMap.id),
+        listMapNodes(publishedMap.id),
+        publishedMap.image_path ? getMapImageUrl(publishedMap.image_path).catch(() => null) : Promise.resolve(null),
+      ])
+    : [[], [], null];
 
   return {
     campusId,
     campusName,
+    mapImageUrl,
     buildings: buildings ?? [],
     facilities: facilities ?? [],
     rooms: rooms ?? [],
@@ -338,6 +344,7 @@ export async function askCampusAi(
           startId,
           destinationId: destMatch.nodeId,
           accessibleOnly,
+          imageUrl: context.mapImageUrl,
         });
         const metrics = computeRouteMetrics(result.route, context.edges);
         const steps = describeRouteSteps(result.route, context.edges);

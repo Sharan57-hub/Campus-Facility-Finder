@@ -110,4 +110,32 @@ describe("analyzeMapImageData", () => {
     // At least one waypoint must detour to the right of the barrier (x > 0.75)
     expect(path.some((point) => point.x > 0.72)).toBe(true);
   });
+
+  it("does not route along outer boundary roads when an interior walkway exists", () => {
+    const width = 60;
+    const height = 60;
+    const mask = new Uint8Array(width * height).fill(1);
+    // Block the direct middle (y=24..36, x=15..45) except an interior corridor on the left (x=10..14)
+    // while leaving the outer boundary completely open
+    for (let y = 24; y <= 36; y += 1) {
+      for (let x = 16; x <= 48; x += 1) {
+        mask[y * width + x] = 0;
+      }
+    }
+
+    const path = findWalkableGridPath(
+      mask,
+      width,
+      height,
+      { x: 0.7, y: 0.15 },
+      { x: 0.7, y: 0.85 },
+    );
+
+    // Every intermediate waypoint must avoid the outer boundary edges (< 0.055 or > 0.945)
+    const intermediate = path.slice(1, -1);
+    expect(intermediate.length).toBeGreaterThan(0);
+    expect(
+      intermediate.every((pt) => pt.x > 0.055 && pt.x < 0.945 && pt.y > 0.055 && pt.y < 0.945),
+    ).toBe(true);
+  });
 });

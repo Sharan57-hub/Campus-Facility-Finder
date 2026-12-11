@@ -5,6 +5,23 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CampusMapPage } from "@/pages/CampusPages";
 
+vi.mock("@/features/navigation/analyzeMap", async () => {
+  const actual = await vi.importActual<typeof import("@/features/navigation/analyzeMap")>(
+    "@/features/navigation/analyzeMap",
+  );
+  return {
+    ...actual,
+    computeAiWalkablePathFromUrl: vi.fn().mockResolvedValue({
+      points: [
+        { x: 0.15, y: 0.25 },
+        { x: 0.31, y: 0.44 },
+        { x: 0.42, y: 0.65 },
+      ],
+      walkableRatio: 0.85,
+    }),
+  };
+});
+
 vi.mock("@/auth/AuthProvider", () => ({
   useAuth: () => ({
     session: null,
@@ -72,11 +89,17 @@ vi.mock("@/components/MapCanvas", () => ({
   MapCanvas: ({
     markers,
     highlightedNodeId,
+    route = [],
   }: {
     markers: { id: string; label: string }[];
     highlightedNodeId?: string;
+    route?: Array<{ id: string; label: string | null }>;
   }) => (
-    <div data-highlighted={highlightedNodeId ?? ""} data-testid="map-canvas">
+    <div
+      data-highlighted={highlightedNodeId ?? ""}
+      data-route-count={route.length}
+      data-testid="map-canvas"
+    >
       {markers.map((marker) => (
         <span key={marker.id}>Map pin: {marker.label}</span>
       ))}
@@ -140,5 +163,13 @@ describe("CampusMapPage latest map details for students and visitors", () => {
     await user.selectOptions(screen.getByLabelText("Jump to map node"), "node-2");
     expect(screen.getByTestId("map-canvas")).toHaveAttribute("data-highlighted", "route:node-2");
     expect(screen.getByText(/Main Gate · Updated/)).toBeInTheDocument();
+
+    // Test in-map AI Path Analysis directions from Main Gate to Central Library
+    await user.selectOptions(screen.getByLabelText("Starting place"), "node-2");
+    await user.selectOptions(screen.getByLabelText("Destination place"), "node-1");
+    await user.click(screen.getByRole("button", { name: "Show AI directions" }));
+    await screen.findByText(/Start at Main Gate\./i);
+    expect(screen.getAllByText("AI Path Analysis").length).toBeGreaterThanOrEqual(2);
+    expect(Number(screen.getByTestId("map-canvas").getAttribute("data-route-count"))).toBe(3);
   });
 });
