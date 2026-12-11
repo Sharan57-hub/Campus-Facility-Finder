@@ -18,6 +18,7 @@ import {
 import { useState, type PropsWithChildren } from "react";
 import { Link, NavLink, useParams } from "react-router-dom";
 import { useAuth } from "@/auth/AuthProvider";
+import { CampusAiAssistant } from "@/components/CampusAiAssistant";
 import { Button } from "@/components/ui";
 import routeIcon from "@/assets/figma/brand-route.svg";
 
@@ -133,6 +134,7 @@ export function WorkspaceLayout({
         </header>
         <main className="workspace-content">{children}</main>
       </div>
+      <CampusAiAssistant workspaceMode={mode} />
     </div>
   );
 }

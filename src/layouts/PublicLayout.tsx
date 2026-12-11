@@ -1,6 +1,7 @@
 import { Menu, X } from "lucide-react";
 import { useState, type PropsWithChildren } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
+import { CampusAiAssistant } from "@/components/CampusAiAssistant";
 import { Button } from "@/components/ui";
 import { useSelectedEntryRole } from "@/lib/roleSelection";
 import routeIcon from "@/assets/figma/brand-route.svg";
@@ -46,8 +47,11 @@ export function PublicLayout({ children }: PropsWithChildren) {
               Switch role
             </button>
           )}
-          <Button className="mobile-login" to="/login">
-            Login
+          <Button className="mobile-login" to="/login/student" variant="secondary">
+            Student Login
+          </Button>
+          <Button className="mobile-login" to="/login/admin">
+            Admin Login
           </Button>
         </nav>
         <Button
@@ -66,12 +70,16 @@ export function PublicLayout({ children }: PropsWithChildren) {
               Switch role
             </Button>
           )}
-          <Button className="desktop-login" to="/login">
-            Login
+          <Button className="desktop-login" to="/login/student" variant="secondary">
+            Student Login
+          </Button>
+          <Button className="desktop-login" to="/login/admin">
+            Admin Login
           </Button>
         </div>
       </header>
       <main>{children}</main>
+      <CampusAiAssistant workspaceMode="visitor" />
       <footer className="public-footer">
         <div>
           <strong>Campus Facility Finder</strong>

@@ -74,4 +74,21 @@ describe("Role selection gate and direct account creation", () => {
     expect(screen.getByRole("heading", { name: "Create student account" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create account" })).toBeInTheDocument();
   });
+
+  it("provides separate login interfaces for students and administrators", () => {
+    renderApp(["/login"]);
+    expect(screen.getByRole("heading", { name: "Choose your login portal" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open Student Login" })).toHaveAttribute("href", "/login/student");
+    expect(screen.getByRole("link", { name: "Open Administrator Login" })).toHaveAttribute("href", "/login/admin");
+
+    cleanup();
+    renderApp(["/login/admin"]);
+    expect(screen.getByRole("heading", { name: "Administrator sign in" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in as Administrator" })).toBeInTheDocument();
+
+    cleanup();
+    renderApp(["/login/student"]);
+    expect(screen.getByRole("heading", { name: "Welcome back" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in as Student" })).toBeInTheDocument();
+  });
 });

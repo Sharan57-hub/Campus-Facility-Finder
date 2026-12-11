@@ -189,6 +189,18 @@ export type QrCode = Timestamped & {
   is_active: boolean;
 };
 
+export type CampusVisitor = Timestamped & {
+  institution_id: string;
+  campus_id: string;
+  visitor_name: string;
+  email: string | null;
+  phone: string | null;
+  purpose: string;
+  status: "active" | "checked_out" | "blocked";
+  notes: string | null;
+  visited_at: string;
+};
+
 type InsertOf<T extends { id?: string }> = Omit<T, "id" | "created_at" | "updated_at"> &
   Partial<Pick<T, Extract<keyof T, "id" | "created_at" | "updated_at">>>;
 
@@ -211,6 +223,10 @@ export interface Database {
       feedback: Table<Feedback, InsertOf<Feedback>>;
       announcements: Table<Announcement, InsertOf<Announcement>>;
       qr_codes: Table<QrCode, InsertOf<QrCode>>;
+      campus_visitors: Table<
+        CampusVisitor,
+        Omit<InsertOf<CampusVisitor>, "visited_at"> & { visited_at?: string }
+      >;
     };
     Views: Record<string, never>;
     Functions: {

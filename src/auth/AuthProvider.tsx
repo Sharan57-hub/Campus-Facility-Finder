@@ -16,8 +16,8 @@ type AuthState = {
   user: User | null;
   memberships: InstitutionMember[];
   loading: boolean;
-  refreshMemberships: () => Promise<void>;
-  signIn: (email: string, password: string) => Promise<void>;
+  refreshMemberships: () => Promise<InstitutionMember[]>;
+  signIn: (email: string, password: string) => Promise<InstitutionMember[]>;
   signUp: (
     email: string,
     password: string,
@@ -36,12 +36,12 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const [memberships, setMemberships] = useState<InstitutionMember[]>([]);
   const [loading, setLoading] = useState(Boolean(supabase));
 
-  const refreshMemberships = useCallback(async () => {
+  const refreshMemberships = useCallback(async (): Promise<InstitutionMember[]> => {
     const client = requireSupabase();
     const { data: authData } = await client.auth.getUser();
     if (!authData.user) {
       setMemberships([]);
-      return;
+      return [];
     }
 
     const metadataName =
@@ -93,11 +93,12 @@ export function AuthProvider({ children }: PropsWithChildren) {
           .eq("status", "active");
         if (retryError) throw retryError;
         setMemberships(provisioned);
-        return;
+        return provisioned;
       }
     }
 
     setMemberships(data);
+    return data;
   }, []);
 
   useEffect(() => {
@@ -148,13 +149,14 @@ export function AuthProvider({ children }: PropsWithChildren) {
   }, [refreshMemberships]);
 
   const signIn = useCallback(
-    async (email: string, password: string) => {
+    async (email: string, password: string): Promise<InstitutionMember[]> => {
       const { data, error } = await requireSupabase().auth.signInWithPassword({ email, password });
       if (error) throw error;
       if (data.session) {
         setSession(data.session);
-        await refreshMemberships();
+        return refreshMemberships();
       }
+      return [];
     },
     [refreshMemberships],
   );

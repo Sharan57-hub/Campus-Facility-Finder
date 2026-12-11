@@ -7,7 +7,14 @@ import { useAuth } from "@/auth/AuthProvider";
 import { MapCanvas } from "@/components/MapCanvas";
 import { WebsiteQrPoster } from "@/components/WebsiteQrPoster";
 import { buildWebsiteQrPosterSvg, renderPosterSvgToPngBlob } from "@/components/websiteQrPosterSvg";
-import { getCampus, getMapImageUrl, listMapMarkers } from "@/services/campus";
+import {
+  cleanupBuildingAfterNodeRemoval,
+  getCampus,
+  getMapImageUrl,
+  listMapMarkers,
+  syncBuildingLabelOnRename,
+  syncNodeBuildingStatus,
+} from "@/services/campus";
 import { generateFloorSpecs } from "@/lib/floors";
 import { formatMapTimestamp, getLatestMapTimestamp, mergeMapDisplayMarkers } from "@/lib/mapDetails";
 import { requireSupabase } from "@/lib/supabase";
@@ -199,6 +206,13 @@ async function saveAdminRecord(resource: AdminResource, campusId: string, values
       ? await client.from("buildings").update(fields).eq("id", recordId).eq("campus_id", campusId)
       : await client.from("buildings").insert({ ...fields, institution_id: campus.institution_id, campus_id: campusId, address: null, is_public: true });
     if (result.error) throw result.error;
+    if (recordId) {
+      await client
+        .from("route_nodes")
+        .update({ label: values.name })
+        .eq("building_id", recordId)
+        .eq("campus_id", campusId);
+    }
     return;
   }
   if (resource === "floors") {
@@ -498,6 +512,14 @@ export function AdminResourcePage({ resource }: { resource: AdminResource }) {
       />
     );
   }
+  if (resource === "users") {
+    return (
+      <UserManagementView
+        campusId={campusId}
+        onInvalidate={invalidateCampusQueries}
+      />
+    );
+  }
   return (
     <>
       <PageTitle title={resourceTitles[resource]} description={`Manage ${resourceTitles[resource].toLowerCase()} for this campus.`} actions={
@@ -570,6 +592,7 @@ function AdminRecordDialog({
   resource,
   record,
   campusId,
+  defaultRole = "student",
   busy,
   errorText,
   onClose,
@@ -578,6 +601,7 @@ function AdminRecordDialog({
   resource: AdminResource;
   record: AdminRecord | null;
   campusId: string;
+  defaultRole?: AdminValues["role"];
   busy: boolean;
   errorText: string;
   onClose: () => void;
@@ -629,7 +653,7 @@ function AdminRecordDialog({
         <form className="form-stack" onSubmit={submit}>
           {resource === "users" ? <>
             <FormField label="Existing user's auth UUID"><input defaultValue={record?.userId ?? ""} disabled={Boolean(record)} name="userId" required /></FormField>
-            <FormField label="Role"><select defaultValue={record?.role ?? "student"} name="role"><option value="student">Student</option><option value="faculty">Faculty</option><option value="campus_admin">Campus administrator</option></select></FormField>
+            <FormField label="Role"><select defaultValue={record?.role ?? defaultRole} name="role"><option value="student">Student</option><option value="faculty">Faculty</option><option value="campus_admin">Campus administrator</option></select></FormField>
           </> : <>
               <FormField label={resource === "rooms" ? "Room name" : "Name"}><input defaultValue={record?.name ?? ""} name="name" required /></FormField>
               {(resource === "buildings" || resource === "rooms") && <FormField label={resource === "rooms" ? "Room no" : "Building code"}><input defaultValue={record?.code ?? ""} name="code" required={resource === "rooms"} /></FormField>}
@@ -963,6 +987,637 @@ function FloorsManagementView({
   );
 }
 
+type VisitorRecord = {
+  id: string;
+  visitor_name: string;
+  email: string | null;
+  phone: string | null;
+  purpose: string;
+  status: "active" | "checked_out" | "blocked";
+  notes: string | null;
+  visited_at: string;
+};
+
+function isMissingVisitorTableError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  const message = "message" in error ? String((error as { message?: unknown }).message ?? "") : "";
+  return (
+    code === "42P01" ||
+    code === "PGRST205" ||
+    message.includes("campus_visitors") ||
+    message.includes("Could not find the table")
+  );
+}
+
+function UserManagementView({
+  campusId,
+  onInvalidate,
+}: {
+  campusId: string;
+  onInvalidate: () => void;
+}) {
+  const { user: currentUser } = useAuth();
+  const queryClient = useQueryClient();
+  const [activeTab, setActiveTab] = useState<"students" | "visitors" | "admins">("students");
+  const [searchTerm, setSearchTerm] = useState("");
+  const [memberDialogOpen, setMemberDialogOpen] = useState(false);
+  const [selectedMember, setSelectedMember] = useState<AdminRecord | null>(null);
+  const [defaultMemberRole, setDefaultMemberRole] = useState<"student" | "faculty" | "campus_admin">("student");
+  const [deleteMemberTarget, setDeleteMemberTarget] = useState<AdminRecord | null>(null);
+  const [visitorDialogOpen, setVisitorDialogOpen] = useState(false);
+  const [selectedVisitor, setSelectedVisitor] = useState<VisitorRecord | null>(null);
+  const [deleteVisitorTarget, setDeleteVisitorTarget] = useState<VisitorRecord | null>(null);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [errorText, setErrorText] = useState("");
+
+  const campusQuery = useQuery({
+    queryKey: ["campus", campusId],
+    queryFn: () => getCampus(campusId),
+    enabled: Boolean(campusId),
+  });
+
+  const membersQuery = useQuery({
+    queryKey: ["admin-records", "users", campusId],
+    queryFn: () => loadAdminRecords("users", campusId),
+    enabled: Boolean(campusId),
+  });
+
+  const visitorsQuery = useQuery({
+    queryKey: ["admin-visitors", campusId],
+    queryFn: async () => {
+      const { data, error } = await requireSupabase()
+        .from("campus_visitors")
+        .select("id,visitor_name,email,phone,purpose,status,notes,visited_at")
+        .eq("campus_id", campusId)
+        .order("visited_at", { ascending: false })
+        .limit(200);
+      if (error) {
+        if (isMissingVisitorTableError(error)) {
+          return { tableMissing: true, items: [] as VisitorRecord[] };
+        }
+        throw error;
+      }
+      return {
+        tableMissing: false,
+        items: (data ?? []) as VisitorRecord[],
+      };
+    },
+    enabled: Boolean(campusId),
+  });
+
+  const visitorInquiriesQuery = useQuery({
+    queryKey: ["admin-visitor-inquiries", campusId],
+    queryFn: async () => {
+      const { data, error } = await requireSupabase()
+        .from("feedback")
+        .select("id,subject,message,status,created_at")
+        .eq("campus_id", campusId)
+        .is("user_id", null)
+        .order("created_at", { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      return data ?? [];
+    },
+    enabled: Boolean(campusId),
+  });
+
+  const refreshUsers = () => {
+    void queryClient.invalidateQueries({ queryKey: ["admin-records", "users", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-visitors", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-visitor-inquiries", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["campus", campusId] });
+    onInvalidate();
+  };
+
+  const saveMember = useMutation({
+    mutationFn: (values: AdminValues) => saveAdminRecord("users", campusId, values, selectedMember?.id),
+    onSuccess: () => {
+      setMemberDialogOpen(false);
+      setSelectedMember(null);
+      setErrorText("");
+      setStatusMessage("Member saved.");
+      refreshUsers();
+    },
+    onError: (err) => setErrorText(extractErrorMessage(err, "Could not save member.")),
+  });
+
+  const updateMemberStatus = useMutation({
+    mutationFn: async ({ memberId, nextStatus }: { memberId: string; nextStatus: "active" | "suspended" }) => {
+      const { error } = await requireSupabase()
+        .from("institution_members")
+        .update({ status: nextStatus })
+        .eq("id", memberId);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setErrorText("");
+      setStatusMessage("Account status updated.");
+      refreshUsers();
+    },
+    onError: (err) => setErrorText(extractErrorMessage(err, "Could not update member status.")),
+  });
+
+  const removeMember = useMutation({
+    mutationFn: (row: AdminRecord) => deleteAdminRecord("users", campusId, row.id),
+    onSuccess: () => {
+      setDeleteMemberTarget(null);
+      setErrorText("");
+      setStatusMessage("Member removed.");
+      refreshUsers();
+    },
+    onError: (err) => setErrorText(extractErrorMessage(err, "Could not remove member.")),
+  });
+
+  const togglePublicVisitorAccess = useMutation({
+    mutationFn: async (nextPublic: boolean) => {
+      const { error } = await requireSupabase()
+        .from("campuses")
+        .update({ is_public: nextPublic })
+        .eq("id", campusId);
+      if (error) throw error;
+      return nextPublic;
+    },
+    onSuccess: (nextPublic) => {
+      setErrorText("");
+      setStatusMessage(nextPublic ? "Visitor portal access enabled." : "Visitor portal access disabled.");
+      refreshUsers();
+    },
+    onError: (err) => setErrorText(extractErrorMessage(err, "Could not update visitor portal access.")),
+  });
+
+  const saveVisitor = useMutation({
+    mutationFn: async (formData: FormData) => {
+      const client = requireSupabase();
+      const institutionId = campusQuery.data?.institution_id;
+      if (!institutionId) throw new Error("Campus details unavailable.");
+      const fields = {
+        visitor_name: String(formData.get("visitor_name") ?? "").trim(),
+        email: String(formData.get("email") ?? "").trim() || null,
+        phone: String(formData.get("phone") ?? "").trim() || null,
+        purpose: String(formData.get("purpose") ?? "").trim() || "Campus visit",
+        status: (String(formData.get("status") ?? "active") as VisitorRecord["status"]),
+        notes: String(formData.get("notes") ?? "").trim() || null,
+      };
+      if (!fields.visitor_name) throw new Error("Visitor name is required.");
+      const res = selectedVisitor
+        ? await client.from("campus_visitors").update(fields).eq("id", selectedVisitor.id).eq("campus_id", campusId)
+        : await client.from("campus_visitors").insert({ ...fields, institution_id: institutionId, campus_id: campusId });
+      if (res.error) throw res.error;
+    },
+    onSuccess: () => {
+      setVisitorDialogOpen(false);
+      setSelectedVisitor(null);
+      setErrorText("");
+      setStatusMessage("Visitor record saved.");
+      refreshUsers();
+    },
+    onError: (err) => setErrorText(extractErrorMessage(err, "Could not save visitor.")),
+  });
+
+  const updateVisitorStatus = useMutation({
+    mutationFn: async ({ visitorId, status }: { visitorId: string; status: VisitorRecord["status"] }) => {
+      const { error } = await requireSupabase()
+        .from("campus_visitors")
+        .update({ status })
+        .eq("id", visitorId)
+        .eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setErrorText("");
+      setStatusMessage("Visitor status updated.");
+      refreshUsers();
+    },
+    onError: (err) => setErrorText(extractErrorMessage(err, "Could not update visitor status.")),
+  });
+
+  const removeVisitor = useMutation({
+    mutationFn: async (visitorId: string) => {
+      const { error } = await requireSupabase()
+        .from("campus_visitors")
+        .delete()
+        .eq("id", visitorId)
+        .eq("campus_id", campusId);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setDeleteVisitorTarget(null);
+      setErrorText("");
+      setStatusMessage("Visitor removed.");
+      refreshUsers();
+    },
+    onError: (err) => setErrorText(extractErrorMessage(err, "Could not remove visitor.")),
+  });
+
+  const allMembers = membersQuery.data ?? [];
+  const studentMembers = allMembers.filter((m) => m.role === "student" || m.role === "faculty");
+  const adminMembers = allMembers.filter((m) => m.role === "campus_admin");
+  const visitorsList = visitorsQuery.data?.items ?? [];
+  const inquiriesList = visitorInquiriesQuery.data ?? [];
+
+  const q = searchTerm.trim().toLowerCase();
+  const filteredStudents = q
+    ? studentMembers.filter((m) => `${m.name} ${m.detail}`.toLowerCase().includes(q))
+    : studentMembers;
+  const filteredAdmins = q
+    ? adminMembers.filter((m) => `${m.name} ${m.detail}`.toLowerCase().includes(q))
+    : adminMembers;
+  const filteredVisitors = q
+    ? visitorsList.filter((v) =>
+        `${v.visitor_name} ${v.email ?? ""} ${v.phone ?? ""} ${v.purpose}`.toLowerCase().includes(q),
+      )
+    : visitorsList;
+
+  return (
+    <>
+      <PageTitle
+        title="User management"
+        description="Manage Students, Visitors, and Administrators separately for this campus."
+        actions={
+          activeTab === "visitors" ? (
+            <Button
+              disabled={Boolean(visitorsQuery.data?.tableMissing)}
+              onClick={() => {
+                setSelectedVisitor(null);
+                setErrorText("");
+                setVisitorDialogOpen(true);
+              }}
+            >
+              Add visitor
+            </Button>
+          ) : (
+            <Button
+              onClick={() => {
+                setSelectedMember(null);
+                setDefaultMemberRole(activeTab === "admins" ? "campus_admin" : "student");
+                setErrorText("");
+                setMemberDialogOpen(true);
+              }}
+            >
+              {activeTab === "admins" ? "Add administrator" : "Add student"}
+            </Button>
+          )
+        }
+      />
+
+      <div className="metric-grid user-mgmt-metrics">
+        <Metric label="Students & Faculty" value={studentMembers.length} />
+        <Metric label="Visitors" value={visitorsList.length} />
+        <Metric label="Visitor Inquiries" value={inquiriesList.length} />
+        <Metric label="Administrators" value={adminMembers.length} />
+      </div>
+
+      {statusMessage && <p className="alert alert-success" role="status">{statusMessage}</p>}
+      {errorText && <ErrorState error={errorText} />}
+      {(membersQuery.error || visitorsQuery.error || visitorInquiriesQuery.error) && (
+        <ErrorState error={membersQuery.error ?? visitorsQuery.error ?? visitorInquiriesQuery.error} />
+      )}
+
+      <Card className="user-mgmt-toolbar">
+        <div className="user-mgmt-tabs" role="tablist" aria-label="User management groups">
+          <button
+            aria-selected={activeTab === "students"}
+            className={`user-tab-btn ${activeTab === "students" ? "active" : ""}`}
+            onClick={() => setActiveTab("students")}
+            role="tab"
+            type="button"
+          >
+            Students ({studentMembers.length})
+          </button>
+          <button
+            aria-selected={activeTab === "visitors"}
+            className={`user-tab-btn ${activeTab === "visitors" ? "active" : ""}`}
+            onClick={() => setActiveTab("visitors")}
+            role="tab"
+            type="button"
+          >
+            Visitors ({visitorsList.length + inquiriesList.length})
+          </button>
+          <button
+            aria-selected={activeTab === "admins"}
+            className={`user-tab-btn ${activeTab === "admins" ? "active" : ""}`}
+            onClick={() => setActiveTab("admins")}
+            role="tab"
+            type="button"
+          >
+            Administrators ({adminMembers.length})
+          </button>
+        </div>
+        <input
+          aria-label="Filter users by name, email, or purpose"
+          className="user-mgmt-search"
+          onChange={(event) => setSearchTerm(event.target.value)}
+          placeholder={`Search ${activeTab}…`}
+          value={searchTerm}
+        />
+      </Card>
+
+      {activeTab === "students" && (
+        <>
+          {membersQuery.isLoading && <LoadingState label="Loading students…" />}
+          {!membersQuery.isLoading && !filteredStudents.length ? (
+            <EmptyState
+              title="No students found"
+              description="Students who register through the Student Login portal or are added by an administrator will appear here."
+            />
+          ) : (
+            <Card className="table-card">
+              <div className="table-scroll">
+                <table className="responsive-table">
+                  <thead>
+                    <tr><th>Name</th><th>Details</th><th>Role</th><th>Status</th><th>Actions</th></tr>
+                  </thead>
+                  <tbody>
+                    {filteredStudents.map((row) => (
+                      <tr key={row.id}>
+                        <td data-label="Name">{row.name}</td>
+                        <td data-label="Details">{row.detail}</td>
+                        <td data-label="Role"><span className="category-badge">{row.role === "faculty" ? "Faculty" : "Student"}</span></td>
+                        <td data-label="Status"><StatusBadge>{row.status}</StatusBadge></td>
+                        <td className="table-actions" data-label="Actions">
+                          <Button variant="secondary" onClick={() => { setSelectedMember(row); setErrorText(""); setMemberDialogOpen(true); }}>Edit</Button>
+                          <Button
+                            disabled={updateMemberStatus.isPending}
+                            variant="secondary"
+                            onClick={() =>
+                              updateMemberStatus.mutate({
+                                memberId: row.id,
+                                nextStatus: row.status === "suspended" ? "active" : "suspended",
+                              })
+                            }
+                          >
+                            {row.status === "suspended" ? "Activate" : "Suspend"}
+                          </Button>
+                          <Button variant="danger" onClick={() => setDeleteMemberTarget(row)}>Remove</Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+        </>
+      )}
+
+      {activeTab === "visitors" && (
+        <div className="simple-map-stack">
+          <Card className="visitor-access-card">
+            <div>
+              <h2>Public visitor portal access</h2>
+              <p className="muted">
+                Control whether campus visitors can browse maps, buildings, and directions without signing in.
+              </p>
+            </div>
+            <div className="simple-node-row-actions">
+              <StatusBadge>{campusQuery.data?.is_public ? "Public access ON" : "Private"}</StatusBadge>
+              <Button
+                disabled={togglePublicVisitorAccess.isPending || !campusQuery.data}
+                onClick={() => togglePublicVisitorAccess.mutate(!campusQuery.data?.is_public)}
+                variant="secondary"
+              >
+                {campusQuery.data?.is_public ? "Disable visitor access" : "Enable visitor access"}
+              </Button>
+            </div>
+          </Card>
+
+          {visitorsQuery.data?.tableMissing ? (
+            <Card>
+              <h2>Visitor passes &amp; check-ins</h2>
+              <p className="muted">
+                Run migration <code>202612110011_visitor_management_and_sync.sql</code> in Supabase to enable visitor pass logging and visitor status management.
+              </p>
+            </Card>
+          ) : visitorsQuery.isLoading ? (
+            <LoadingState label="Loading visitors…" />
+          ) : !filteredVisitors.length ? (
+            <EmptyState
+              title="No visitor records yet"
+              description="Visitors entering via the Visitor portal or added manually here will appear in this list."
+            />
+          ) : (
+            <Card className="table-card">
+              <div className="section-heading compact" style={{ padding: "16px 16px 0" }}>
+                <h2>Visitor check-ins ({filteredVisitors.length})</h2>
+              </div>
+              <div className="table-scroll">
+                <table className="responsive-table">
+                  <thead>
+                    <tr><th>Visitor</th><th>Contact</th><th>Purpose</th><th>Status</th><th>Visited</th><th>Actions</th></tr>
+                  </thead>
+                  <tbody>
+                    {filteredVisitors.map((visitor) => (
+                      <tr key={visitor.id}>
+                        <td data-label="Visitor"><strong>{visitor.visitor_name}</strong></td>
+                        <td data-label="Contact">{visitor.email || visitor.phone || "Self-service visitor"}</td>
+                        <td data-label="Purpose">{visitor.purpose}</td>
+                        <td data-label="Status"><StatusBadge>{visitor.status}</StatusBadge></td>
+                        <td data-label="Visited">{new Date(visitor.visited_at).toLocaleString()}</td>
+                        <td className="table-actions" data-label="Actions">
+                          <Button
+                            variant="secondary"
+                            onClick={() => {
+                              setSelectedVisitor(visitor);
+                              setErrorText("");
+                              setVisitorDialogOpen(true);
+                            }}
+                          >
+                            Edit
+                          </Button>
+                          <Button
+                            disabled={updateVisitorStatus.isPending}
+                            variant="secondary"
+                            onClick={() =>
+                              updateVisitorStatus.mutate({
+                                visitorId: visitor.id,
+                                status: visitor.status === "active" ? "checked_out" : "active",
+                              })
+                            }
+                          >
+                            {visitor.status === "active" ? "Check out" : "Activate"}
+                          </Button>
+                          <Button variant="danger" onClick={() => setDeleteVisitorTarget(visitor)}>Delete</Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+
+          <Card>
+            <div className="section-heading compact">
+              <h2>Visitor desk inquiries ({inquiriesList.length})</h2>
+              <Button to={`/admin/${campusId}/feedback`} variant="secondary">All feedback</Button>
+            </div>
+            {!inquiriesList.length ? (
+              <p className="muted">No anonymous visitor inquiries submitted yet.</p>
+            ) : (
+              inquiriesList.map((inq) => (
+                <div className="list-row" key={inq.id}>
+                  <div>
+                    <strong>{inq.subject}</strong>
+                    <p>{inq.message}</p>
+                    <small className="muted">{new Date(inq.created_at).toLocaleDateString()}</small>
+                  </div>
+                  <StatusBadge>{inq.status}</StatusBadge>
+                </div>
+              ))
+            )}
+          </Card>
+        </div>
+      )}
+
+      {activeTab === "admins" && (
+        <>
+          {membersQuery.isLoading && <LoadingState label="Loading administrators…" />}
+          {!membersQuery.isLoading && !filteredAdmins.length ? (
+            <EmptyState
+              title="No administrators found"
+              description="Add an administrator to help manage this campus."
+            />
+          ) : (
+            <Card className="table-card">
+              <div className="table-scroll">
+                <table className="responsive-table">
+                  <thead>
+                    <tr><th>Name</th><th>Details</th><th>Status</th><th>Actions</th></tr>
+                  </thead>
+                  <tbody>
+                    {filteredAdmins.map((row) => {
+                      const isSelf = row.userId === currentUser?.id;
+                      return (
+                        <tr key={row.id}>
+                          <td data-label="Name">
+                            {row.name} {isSelf && <span className="category-badge">You</span>}
+                          </td>
+                          <td data-label="Details">{row.detail}</td>
+                          <td data-label="Status"><StatusBadge>{row.status}</StatusBadge></td>
+                          <td className="table-actions" data-label="Actions">
+                            <Button
+                              disabled={isSelf}
+                              variant="secondary"
+                              onClick={() => { setSelectedMember(row); setErrorText(""); setMemberDialogOpen(true); }}
+                            >
+                              Edit
+                            </Button>
+                            <Button
+                              disabled={isSelf || updateMemberStatus.isPending}
+                              variant="secondary"
+                              onClick={() =>
+                                updateMemberStatus.mutate({
+                                  memberId: row.id,
+                                  nextStatus: row.status === "suspended" ? "active" : "suspended",
+                                })
+                              }
+                            >
+                              {row.status === "suspended" ? "Activate" : "Suspend"}
+                            </Button>
+                            <Button
+                              disabled={isSelf}
+                              variant="danger"
+                              onClick={() => setDeleteMemberTarget(row)}
+                            >
+                              Remove
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+        </>
+      )}
+
+      {memberDialogOpen && (
+        <AdminRecordDialog
+          busy={saveMember.isPending}
+          campusId={campusId}
+          defaultRole={defaultMemberRole}
+          errorText={errorText}
+          onClose={() => { setMemberDialogOpen(false); setErrorText(""); }}
+          onSave={(values) => saveMember.mutate(values)}
+          record={selectedMember}
+          resource="users"
+        />
+      )}
+
+      {visitorDialogOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => setVisitorDialogOpen(false)}>
+          <section aria-modal="true" className="dialog form-dialog" role="dialog" onMouseDown={(event) => event.stopPropagation()}>
+            <div className="section-heading compact">
+              <h2>{selectedVisitor ? "Edit visitor" : "Add visitor"}</h2>
+              <Button variant="ghost" onClick={() => setVisitorDialogOpen(false)}>Close</Button>
+            </div>
+            <form
+              className="form-stack"
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveVisitor.mutate(new FormData(event.currentTarget));
+              }}
+            >
+              <FormField label="Visitor name">
+                <input defaultValue={selectedVisitor?.visitor_name ?? ""} name="visitor_name" required />
+              </FormField>
+              <FormField label="Email (optional)">
+                <input defaultValue={selectedVisitor?.email ?? ""} name="email" type="email" />
+              </FormField>
+              <FormField label="Phone (optional)">
+                <input defaultValue={selectedVisitor?.phone ?? ""} name="phone" />
+              </FormField>
+              <FormField label="Purpose of visit">
+                <input defaultValue={selectedVisitor?.purpose ?? "Campus tour / Enquiry"} name="purpose" required />
+              </FormField>
+              <FormField label="Status">
+                <select defaultValue={selectedVisitor?.status ?? "active"} name="status">
+                  <option value="active">Active</option>
+                  <option value="checked_out">Checked out</option>
+                  <option value="blocked">Blocked</option>
+                </select>
+              </FormField>
+              <FormField label="Notes (optional)">
+                <textarea defaultValue={selectedVisitor?.notes ?? ""} name="notes" rows={2} />
+              </FormField>
+              <Button disabled={saveVisitor.isPending} type="submit">
+                {saveVisitor.isPending ? "Saving…" : "Save visitor"}
+              </Button>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {deleteMemberTarget && (
+        <ConfirmDialog
+          busy={removeMember.isPending}
+          confirmLabel="Remove"
+          errorText={errorText}
+          message={`Remove ${deleteMemberTarget.name} from this campus?`}
+          onCancel={() => setDeleteMemberTarget(null)}
+          onConfirm={() => removeMember.mutate(deleteMemberTarget)}
+          title={`Remove ${deleteMemberTarget.name}?`}
+        />
+      )}
+
+      {deleteVisitorTarget && (
+        <ConfirmDialog
+          busy={removeVisitor.isPending}
+          confirmLabel="Delete"
+          errorText={errorText}
+          message={`Delete visitor pass for ${deleteVisitorTarget.visitor_name}?`}
+          onCancel={() => setDeleteVisitorTarget(null)}
+          onConfirm={() => removeVisitor.mutate(deleteVisitorTarget.id)}
+          title={`Delete ${deleteVisitorTarget.visitor_name}?`}
+        />
+      )}
+    </>
+  );
+}
+
 export function MapManagementPage() {
   const { campusId = "" } = useParams();
   const queryClient = useQueryClient();
@@ -1022,6 +1677,11 @@ export function MapManagementPage() {
     void queryClient.invalidateQueries({ queryKey: ["admin-route-edges", campusId] });
     void queryClient.invalidateQueries({ queryKey: ["route-graph", campusId] });
     void queryClient.invalidateQueries({ queryKey: ["route-map", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["campus-buildings", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-records", "buildings", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-overview", campusId] });
+    void queryClient.invalidateQueries({ queryKey: ["home-map-nodes"] });
+    void queryClient.invalidateQueries({ queryKey: ["campus-ai-context"] });
   };
   const upload = useMutation({
     mutationFn: async (file: File) => {
@@ -1187,10 +1847,14 @@ export function MapManagementPage() {
     mutationFn: async ({ nodeId, label }: { nodeId: string; label: string }) => {
       const trimmed = label.trim();
       if (!trimmed) throw new Error("Node name cannot be empty.");
+      const targetNode = routeNodes.data?.find((item) => item.id === nodeId);
       const { error } = await requireSupabase().from("route_nodes").update({
         label: trimmed,
       }).eq("id", nodeId).eq("campus_id", campusId);
       if (error) throw error;
+      if (targetNode?.building_id) {
+        await syncBuildingLabelOnRename(campusId, targetNode.building_id, trimmed);
+      }
       if (selectedMap) await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
@@ -1200,6 +1864,33 @@ export function MapManagementPage() {
       refresh();
     },
     onError: (error) => setMessage(error instanceof Error ? error.message : "Could not rename node."),
+  });
+  const toggleNodeBuilding = useMutation({
+    mutationFn: async ({ nodeId, isBuilding }: { nodeId: string; isBuilding: boolean }) => {
+      if (!campus.data) throw new Error("Campus details are unavailable.");
+      const targetNode = routeNodes.data?.find((item) => item.id === nodeId);
+      if (!targetNode) throw new Error("Node not found.");
+      await syncNodeBuildingStatus({
+        campusId,
+        institutionId: campus.data.institution_id,
+        nodeId: targetNode.id,
+        label: targetNode.label ?? "Campus Building",
+        isBuilding,
+        currentBuildingId: targetNode.building_id ?? null,
+      });
+      if (selectedMap) await touchCampusMap(selectedMap.id);
+      return isBuilding;
+    },
+    onSuccess: (isBuilding) => {
+      setMessage(
+        isBuilding
+          ? "Node declared as a building and synced with Buildings."
+          : "Node marked as not a building and synced.",
+      );
+      refresh();
+    },
+    onError: (error) =>
+      setMessage(error instanceof Error ? error.message : "Could not update building status."),
   });
   const renameMarker = useMutation({
     mutationFn: async ({ markerId, label }: { markerId: string; label: string }) => {
@@ -1220,12 +1911,16 @@ export function MapManagementPage() {
   const removeNode = useMutation({
     mutationFn: async (nodeId: string) => {
       const client = requireSupabase();
+      const targetNode = routeNodes.data?.find((item) => item.id === nodeId);
       const { error: edgeFromError } = await client.from("route_edges").delete().eq("from_node_id", nodeId).eq("campus_id", campusId);
       if (edgeFromError) throw edgeFromError;
       const { error: edgeToError } = await client.from("route_edges").delete().eq("to_node_id", nodeId).eq("campus_id", campusId);
       if (edgeToError) throw edgeToError;
       const { error } = await client.from("route_nodes").delete().eq("id", nodeId).eq("campus_id", campusId);
       if (error) throw error;
+      if (targetNode?.building_id) {
+        await cleanupBuildingAfterNodeRemoval(campusId, targetNode.building_id);
+      }
       if (selectedMap) await touchCampusMap(selectedMap.id);
     },
     onSuccess: () => {
@@ -1384,6 +2079,11 @@ export function MapManagementPage() {
                 onMarkerRename={(id, label) => (id.startsWith("route:")
                   ? renameNode.mutate({ nodeId: id.slice(6), label })
                   : renameMarker.mutate({ markerId: id, label }))}
+                onToggleBuilding={(id, isBuilding) => {
+                  if (id.startsWith("route:")) {
+                    toggleNodeBuilding.mutate({ nodeId: id.slice(6), isBuilding });
+                  }
+                }}
                 tall
               />
             )}
@@ -1401,49 +2101,83 @@ export function MapManagementPage() {
                   </Button>
                 )}
               </div>
-              {routeNodes.data?.map((node) => (
-                <div className="list-row" key={node.id}>
+              {routeNodes.data?.map((node) => {
+                const isBuilding = Boolean(node.building_id);
+                return (
+                <div className="list-row node-list-row" key={node.id}>
                   {editingNodeId === node.id ? (
-                    <form
-                      className="simple-node-edit-form"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        renameNode.mutate({ nodeId: node.id, label: editingNodeName });
-                      }}
-                    >
-                      <input
-                        aria-label="Edit node name"
-                        onChange={(event) => setEditingNodeName(event.target.value)}
-                        required
-                        value={editingNodeName}
-                      />
-                      <div className="simple-node-row-actions">
-                        <Button disabled={renameNode.isPending} type="submit">
-                          Save
+                    <div className="node-edit-stack">
+                      <form
+                        className="simple-node-edit-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          renameNode.mutate({ nodeId: node.id, label: editingNodeName });
+                        }}
+                      >
+                        <input
+                          aria-label="Edit node name"
+                          onChange={(event) => setEditingNodeName(event.target.value)}
+                          required
+                          value={editingNodeName}
+                        />
+                        <div className="simple-node-row-actions">
+                          <Button disabled={renameNode.isPending} type="submit">
+                            Save
+                          </Button>
+                          <Button
+                            onClick={() => {
+                              setEditingNodeId(null);
+                              setEditingNodeName("");
+                            }}
+                            variant="secondary"
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            disabled={removeNode.isPending}
+                            onClick={() => removeNode.mutate(node.id)}
+                            variant="danger"
+                          >
+                            Delete
+                          </Button>
+                        </div>
+                      </form>
+                      <div className="node-building-declare-row" role="group" aria-label={`Building status for ${node.label ?? "Node"}`}>
+                        <span className="muted">Declare as building:</span>
+                        <Button
+                          disabled={toggleNodeBuilding.isPending}
+                          onClick={() => toggleNodeBuilding.mutate({ nodeId: node.id, isBuilding: true })}
+                          variant={isBuilding ? "primary" : "secondary"}
+                        >
+                          Building
                         </Button>
                         <Button
-                          onClick={() => {
-                            setEditingNodeId(null);
-                            setEditingNodeName("");
-                          }}
-                          variant="secondary"
+                          disabled={toggleNodeBuilding.isPending}
+                          onClick={() => toggleNodeBuilding.mutate({ nodeId: node.id, isBuilding: false })}
+                          variant={!isBuilding ? "primary" : "secondary"}
                         >
-                          Cancel
-                        </Button>
-                        <Button
-                          disabled={removeNode.isPending}
-                          onClick={() => removeNode.mutate(node.id)}
-                          variant="danger"
-                        >
-                          Delete
+                          Not a building
                         </Button>
                       </div>
-                    </form>
+                    </div>
                   ) : (
                     <>
-                      <span>
-                        <strong>{node.label ?? "Node"}</strong> · {Math.round(node.x * 100)}%, {Math.round(node.y * 100)}%
-                      </span>
+                      <div className="node-info-col">
+                        <span>
+                          <strong>{node.label ?? "Node"}</strong> · {Math.round(node.x * 100)}%, {Math.round(node.y * 100)}%
+                          {" "}
+                          <StatusBadge>{isBuilding ? "Building" : "Not a building"}</StatusBadge>
+                        </span>
+                        <div className="node-building-declare-row" role="group" aria-label={`Building status for ${node.label ?? "Node"}`}>
+                          <Button
+                            disabled={toggleNodeBuilding.isPending}
+                            onClick={() => toggleNodeBuilding.mutate({ nodeId: node.id, isBuilding: !isBuilding })}
+                            variant="secondary"
+                          >
+                            {isBuilding ? "Mark as not a building" : "Declare as building"}
+                          </Button>
+                        </div>
+                      </div>
                       <div className="simple-node-row-actions">
                         <Button
                           onClick={() => {
@@ -1465,7 +2199,8 @@ export function MapManagementPage() {
                     </>
                   )}
                 </div>
-              ))}
+                );
+              })}
               {!routeNodes.data?.length && (
                 <p className="muted">No nodes yet. Click anywhere on the map above to add a node.</p>
               )}

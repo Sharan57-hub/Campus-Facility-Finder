@@ -53,6 +53,7 @@ export function mergeMapDisplayMarkers(
       label: marker.label,
       marker_type: marker.marker_type,
       building_id: marker.building_id ?? null,
+      is_building: Boolean(marker.building_id),
     })),
     ...nodes.map((node) => ({
       id: `route:${node.id}`,
@@ -61,6 +62,7 @@ export function mergeMapDisplayMarkers(
       label: node.label ?? "Node",
       marker_type: "route",
       building_id: node.building_id ?? null,
+      is_building: Boolean(node.building_id),
     })),
   ];
 }

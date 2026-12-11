@@ -7,6 +7,7 @@ import type { MapMarker } from "@/types/database";
 
 export type MapMarkerView = Pick<MapMarker, "id" | "x" | "y" | "label" | "marker_type"> & {
   building_id?: string | null;
+  is_building?: boolean;
 };
 export type MapRoutePoint = { id: string; x: number; y: number; label: string | null; node_type: string };
 
@@ -17,6 +18,13 @@ const markerIcon = L.divIcon({
   html: "<span></span>",
   iconAnchor: [9, 9],
   iconSize: [18, 18],
+});
+
+const buildingMarkerIcon = L.divIcon({
+  className: "campus-marker-icon building",
+  html: "<span></span>",
+  iconAnchor: [10, 10],
+  iconSize: [20, 20],
 });
 
 const selectedMarkerIcon = L.divIcon({
@@ -67,12 +75,15 @@ function EditableMarkerPopup({
   marker,
   onRename,
   onDelete,
+  onToggleBuilding,
 }: {
   marker: MapMarkerView;
   onRename?: (markerId: string, nextLabel: string) => void;
   onDelete?: (markerId: string) => void;
+  onToggleBuilding?: (markerId: string, isBuilding: boolean) => void;
 }) {
   const [draftLabel, setDraftLabel] = useState(marker.label);
+  const isBuilding = Boolean(marker.is_building || marker.building_id);
 
   useEffect(() => {
     setDraftLabel(marker.label);
@@ -114,6 +125,29 @@ function EditableMarkerPopup({
               </button>
             )}
           </div>
+          {onToggleBuilding && marker.id.startsWith("route:") && (
+            <div className="map-popup-building-toggle">
+              <span className="map-popup-toggle-label">Declare as building</span>
+              <div className="map-popup-toggle-row" role="group" aria-label="Declare node as building">
+                <button
+                  aria-pressed={isBuilding}
+                  className={`map-popup-toggle-btn ${isBuilding ? "active" : ""}`}
+                  onClick={() => onToggleBuilding(marker.id, true)}
+                  type="button"
+                >
+                  Building
+                </button>
+                <button
+                  aria-pressed={!isBuilding}
+                  className={`map-popup-toggle-btn ${!isBuilding ? "active" : ""}`}
+                  onClick={() => onToggleBuilding(marker.id, false)}
+                  type="button"
+                >
+                  Not a building
+                </button>
+              </div>
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -199,6 +233,7 @@ export function MapCanvas({
   onMarkerMove,
   onMarkerRename,
   onMarkerDelete,
+  onToggleBuilding,
   onSelectDestination,
 }: {
   imageUrl: string;
@@ -213,6 +248,7 @@ export function MapCanvas({
   onMarkerMove?: (markerId: string, point: { x: number; y: number }) => void;
   onMarkerRename?: (markerId: string, nextLabel: string) => void;
   onMarkerDelete?: (markerId: string) => void;
+  onToggleBuilding?: (markerId: string, isBuilding: boolean) => void;
   onSelectDestination?: (marker: MapMarkerView) => void;
 }) {
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
@@ -359,9 +395,10 @@ export function MapCanvas({
         {markers.map((marker) => {
           const position = toLatLng(marker.x, marker.y);
           const isHighlighted = highlightedNodeId === marker.id || marker.marker_type === "selected";
+          const isBuilding = Boolean(marker.is_building || marker.building_id);
           const pathOptions = {
             color: "#FFFFFF",
-            fillColor: isHighlighted ? "#E87922" : marker.marker_type === "route" ? "#0B2D52" : "#242529",
+            fillColor: isHighlighted ? "#E87922" : isBuilding ? "#D96B16" : marker.marker_type === "route" ? "#0B2D52" : "#242529",
             fillOpacity: 1,
             weight: 2.5,
           };
@@ -378,7 +415,7 @@ export function MapCanvas({
                   });
                 },
               }}
-              icon={isHighlighted ? selectedMarkerIcon : markerIcon}
+              icon={isHighlighted ? selectedMarkerIcon : isBuilding ? buildingMarkerIcon : markerIcon}
               key={marker.id}
               position={position}
             >
@@ -387,6 +424,7 @@ export function MapCanvas({
                   marker={marker}
                   onDelete={onMarkerDelete}
                   onRename={onMarkerRename}
+                  onToggleBuilding={onToggleBuilding}
                 />
               </Popup>
             </Marker>
@@ -395,6 +433,7 @@ export function MapCanvas({
               <Popup>
                 <div className="map-popup-content">
                   <strong>{marker.label}</strong>
+                  {isBuilding && <span className="map-popup-building-pill">Building</span>}
                   {onSelectDestination && (
                     <button
                       className="map-popup-action"

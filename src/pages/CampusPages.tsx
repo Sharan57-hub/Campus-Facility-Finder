@@ -238,6 +238,16 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
     enabled: Boolean(campusId),
   });
 
+  const mapNodesQuery = useQuery({
+    queryKey: ["facility-map-nodes", campusId],
+    queryFn: async () => {
+      const map = await getCampusMap(campusId);
+      if (!map) return [];
+      return listMapNodes(map.id);
+    },
+    enabled: Boolean(campusId),
+  });
+
   const queryResult = useQuery({
     queryKey: ["facility-search", campusId, urlQuery, category, floorId, page],
     queryFn: () => searchFacilities({
@@ -287,6 +297,14 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
     return filtered.length > 0 ? filtered : items;
   }, [activeNeedSpec, matchedNeedBuildings, queryResult.data?.items]);
 
+  const matchingMapNodes = useMemo(() => {
+    const nodes = mapNodesQuery.data ?? [];
+    if (!nodes.length) return [];
+    const trimmed = urlQuery.trim().toLowerCase();
+    if (!trimmed) return nodes.slice(0, 8);
+    return nodes.filter((node) => (node.label ?? "").toLowerCase().includes(trimmed));
+  }, [mapNodesQuery.data, urlQuery]);
+
   function applySearch(nextQuery: string, nextCategory: string, nextFloor = floorId, nextNeed = "") {
     const next = new URLSearchParams();
     if (nextQuery.trim()) next.set("q", nextQuery.trim());
@@ -307,17 +325,27 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
       <Card>
         <form className="search-panel" onSubmit={(event) => { event.preventDefault(); applySearch(query, category, floorId, ""); }}>
           <div className="inline-search"><Search size={16} /><input aria-label="Search facilities or room numbers" placeholder="Search by facility name, room number (e.g. E-204), or department" onChange={(event) => setQuery(event.target.value)} value={query} /><Button type="submit">Search</Button></div>
-          <div className="explorer-needs-row" aria-label="Quick campus needs">
-            {VISITOR_NEEDS.map((need) => (
-              <button
-                className={urlNeed === need.key ? "chip-btn active" : "chip-btn"}
-                key={need.key}
-                onClick={() => applySearch("", NEED_CATEGORY_MAP[need.key] ?? "All", "", need.key)}
-                type="button"
-              >
-                {need.shortLabel}
-              </button>
-            ))}
+          <div className="explorer-needs-row" aria-label={mapNodesQuery.data?.length ? "Campus map suggestions" : "Quick campus needs"}>
+            {mapNodesQuery.data?.length
+              ? mapNodesQuery.data.slice(0, 8).map((node) => (
+                  <Link
+                    className="chip-btn"
+                    key={node.id}
+                    to={`${campusBase}/map?destination=${encodeURIComponent(node.id)}`}
+                  >
+                    {node.label ?? "Node"}{node.building_id ? " · Building" : ""}
+                  </Link>
+                ))
+              : VISITOR_NEEDS.map((need) => (
+                  <button
+                    className={urlNeed === need.key ? "chip-btn active" : "chip-btn"}
+                    key={need.key}
+                    onClick={() => applySearch("", NEED_CATEGORY_MAP[need.key] ?? "All", "", need.key)}
+                    type="button"
+                  >
+                    {need.shortLabel}
+                  </button>
+                ))}
           </div>
           <div className="filter-row">
             <label className="sr-only" htmlFor="facility-category">Category</label>
@@ -332,6 +360,38 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
           </div>
         </form>
       </Card>
+      {!activeNeedSpec && matchingMapNodes.length > 0 && (
+        <>
+          <div className="section-heading result-heading">
+            <h2>{urlQuery.trim() ? `Matching map locations (${matchingMapNodes.length})` : "Suggested map locations"}</h2>
+            <span className="muted">Synced directly with campus map nodes</span>
+          </div>
+          <div className="result-grid">
+            {matchingMapNodes.map((node) => (
+              <Card className="facility-card" key={node.id}>
+                <div className="section-heading compact">
+                  <span className="category-badge">{node.building_id ? "Building" : "Map node"}</span>
+                  <StatusBadge>{Math.round(node.x * 100)}%, {Math.round(node.y * 100)}%</StatusBadge>
+                </div>
+                <h3>{node.label ?? "Campus node"}</h3>
+                <div className="card-actions">
+                  <Button to={`${campusBase}/map?destination=${encodeURIComponent(node.id)}`} variant="secondary">
+                    View on map
+                  </Button>
+                  {node.building_id && (
+                    <Button to={`${campusBase}/buildings/${node.building_id}`} variant="secondary">
+                      Building &amp; floors
+                    </Button>
+                  )}
+                  <Button to={`${campusBase}/directions?destination=${encodeURIComponent(node.id)}`}>
+                    Get directions
+                  </Button>
+                </div>
+              </Card>
+            ))}
+          </div>
+        </>
+      )}
       {activeNeedSpec && matchedNeedBuildings.length > 0 && (
         <>
           <div className="section-heading result-heading">
@@ -450,9 +510,9 @@ export function FacilitySearchPage({ visitor = false, mode = "student" }: { visi
   );
 }
 
-export function BuildingsDirectoryPage({ mode = "student" }: { mode?: "student" | "faculty" }) {
+export function BuildingsDirectoryPage({ visitor = false, mode = "student" }: { visitor?: boolean; mode?: "student" | "faculty" }) {
   const { campusId = "" } = useParams();
-  const campusBase = `/app/${campusId}/${mode}`;
+  const campusBase = visitor ? `/campus/${campusId}` : `/app/${campusId}/${mode}`;
   const query = useQuery({
     queryKey: ["campus-buildings", campusId],
     queryFn: () => listCampusBuildings(campusId),
@@ -463,7 +523,7 @@ export function BuildingsDirectoryPage({ mode = "student" }: { mode?: "student" 
       <PageTitle
         eyebrow="REVA UNIVERSITY"
         title="Buildings & floors"
-        description="Browse campus buildings to view floor directories and room numbers."
+        description="Browse campus buildings synced with map nodes to view floor directories and room numbers."
       />
       {query.isLoading && <LoadingState label="Loading campus buildings…" />}
       {query.error && <ErrorState error={query.error} />}
@@ -476,7 +536,7 @@ export function BuildingsDirectoryPage({ mode = "student" }: { mode?: "student" 
             <Card className="facility-card" key={building.id}>
               <div className="section-heading compact">
                 <span className="icon-tile"><Building2 size={17} /></span>
-                {building.code && <span className="room-badge">{building.code}</span>}
+                {building.code ? <span className="room-badge">{building.code}</span> : building.mapNodeId ? <StatusBadge>Mapped</StatusBadge> : null}
               </div>
               <h3>{building.name}</h3>
               <p className="muted">{building.description ?? building.address ?? "Campus building"}</p>
@@ -486,6 +546,7 @@ export function BuildingsDirectoryPage({ mode = "student" }: { mode?: "student" 
               </div>
               <div className="card-actions">
                 <Button to={`${campusBase}/buildings/${building.id}`}>Floors & rooms</Button>
+                <Button to={`${campusBase}/map?destination=${encodeURIComponent(building.mapNodeId ?? building.id)}`} variant="secondary">View on map</Button>
                 <Button to={`${campusBase}/directions?destination=${building.id}`} variant="secondary">Get directions</Button>
               </div>
             </Card>
@@ -945,17 +1006,30 @@ export function CampusMapPage({ editor = false }: { editor?: boolean }) {
                       }}
                       type="button"
                     >
-                      <strong>{item.label}</strong>
+                      <strong>
+                        {item.label}{" "}
+                        <span className="category-badge">{item.buildingId ? "Building" : "Node"}</span>
+                      </strong>
                       <small className="muted">
                         {updatedLabel ? `Updated ${updatedLabel}` : "Published on map"} · {Math.round(item.x * 100)}%, {Math.round(item.y * 100)}%
                       </small>
                     </button>
-                    <Button
-                      to={`${directionsBase}?destination=${encodeURIComponent(item.targetId)}`}
-                      variant="secondary"
-                    >
-                      Directions
-                    </Button>
+                    <div className="simple-node-row-actions">
+                      {item.buildingId && (
+                        <Button
+                          to={`${location.pathname.replace(/\/map\/?$/, "")}/buildings/${item.buildingId}`}
+                          variant="secondary"
+                        >
+                          Building
+                        </Button>
+                      )}
+                      <Button
+                        to={`${directionsBase}?destination=${encodeURIComponent(item.targetId)}`}
+                        variant="secondary"
+                      >
+                        Directions
+                      </Button>
+                    </div>
                   </div>
                 );
               })}

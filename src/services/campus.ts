@@ -159,28 +159,38 @@ export async function searchRooms({
 
 export async function listCampusBuildings(campusId: string) {
   const client = requireSupabase();
-  const [{ data: buildings, error: buildingsError }, { data: floors, error: floorsError }, { data: rooms, error: roomsError }] =
-    await Promise.all([
-      client
-        .from("buildings")
-        .select("id,name,code,description,address")
-        .eq("campus_id", campusId)
-        .eq("is_public", true)
-        .order("name"),
-      client
-        .from("floors")
-        .select("id,building_id")
-        .eq("campus_id", campusId),
-      client
-        .from("rooms")
-        .select("id,building_id")
-        .eq("campus_id", campusId)
-        .eq("is_public", true),
-    ]);
+  const [
+    { data: buildings, error: buildingsError },
+    { data: floors, error: floorsError },
+    { data: rooms, error: roomsError },
+    { data: nodes, error: nodesError },
+  ] = await Promise.all([
+    client
+      .from("buildings")
+      .select("id,name,code,description,address")
+      .eq("campus_id", campusId)
+      .eq("is_public", true)
+      .order("name"),
+    client
+      .from("floors")
+      .select("id,building_id")
+      .eq("campus_id", campusId),
+    client
+      .from("rooms")
+      .select("id,building_id")
+      .eq("campus_id", campusId)
+      .eq("is_public", true),
+    client
+      .from("route_nodes")
+      .select("id,building_id")
+      .eq("campus_id", campusId)
+      .not("building_id", "is", null),
+  ]);
 
   if (buildingsError) throw buildingsError;
   if (floorsError) throw floorsError;
   if (roomsError) throw roomsError;
+  if (nodesError) throw nodesError;
 
   const floorCounts = new Map<string, number>();
   for (const floor of floors) {
@@ -190,11 +200,18 @@ export async function listCampusBuildings(campusId: string) {
   for (const room of rooms) {
     roomCounts.set(room.building_id, (roomCounts.get(room.building_id) ?? 0) + 1);
   }
+  const nodeByBuilding = new Map<string, string>();
+  for (const node of nodes ?? []) {
+    if (node.building_id && !nodeByBuilding.has(node.building_id)) {
+      nodeByBuilding.set(node.building_id, node.id);
+    }
+  }
 
   return buildings.map((building) => ({
     ...building,
     floorCount: floorCounts.get(building.id) ?? 0,
     roomCount: roomCounts.get(building.id) ?? 0,
+    mapNodeId: nodeByBuilding.get(building.id) ?? null,
   }));
 }
 
@@ -274,10 +291,140 @@ export async function listMapNodes(mapId: string) {
   return data;
 }
 
+export async function listPublishedCampusNodes(campusId: string) {
+  const map = await getCampusMap(campusId);
+  if (!map) return [];
+  return listMapNodes(map.id);
+}
+
 export async function getMapImageUrl(imagePath: string) {
   const { data, error } = await requireSupabase()
     .storage.from("campus-maps")
     .createSignedUrl(imagePath, 60 * 15);
   if (error) throw error;
   return data.signedUrl;
+}
+
+async function cleanupBuildingIfUnused(campusId: string, buildingId: string) {
+  const client = requireSupabase();
+  const [nodesRes, floorsRes, roomsRes, facilitiesRes, markersRes, qrRes] = await Promise.all([
+    client.from("route_nodes").select("id", { count: "exact", head: true }).eq("campus_id", campusId).eq("building_id", buildingId),
+    client.from("floors").select("id", { count: "exact", head: true }).eq("campus_id", campusId).eq("building_id", buildingId),
+    client.from("rooms").select("id", { count: "exact", head: true }).eq("campus_id", campusId).eq("building_id", buildingId),
+    client.from("facilities").select("id", { count: "exact", head: true }).eq("campus_id", campusId).eq("building_id", buildingId),
+    client.from("map_markers").select("id", { count: "exact", head: true }).eq("campus_id", campusId).eq("building_id", buildingId),
+    client.from("qr_codes").select("id", { count: "exact", head: true }).eq("campus_id", campusId).eq("building_id", buildingId),
+  ]);
+  const totalRefs =
+    (nodesRes.count ?? 0) +
+    (floorsRes.count ?? 0) +
+    (roomsRes.count ?? 0) +
+    (facilitiesRes.count ?? 0) +
+    (markersRes.count ?? 0) +
+    (qrRes.count ?? 0);
+  if (totalRefs === 0) {
+    await client.from("buildings").delete().eq("id", buildingId).eq("campus_id", campusId);
+  }
+}
+
+export async function syncNodeBuildingStatus({
+  campusId,
+  institutionId,
+  nodeId,
+  label,
+  isBuilding,
+  currentBuildingId,
+}: {
+  campusId: string;
+  institutionId: string;
+  nodeId: string;
+  label: string;
+  isBuilding: boolean;
+  currentBuildingId: string | null;
+}): Promise<string | null> {
+  const client = requireSupabase();
+  const cleanLabel = label.trim() || "Campus Building";
+
+  if (isBuilding) {
+    let targetBuildingId = currentBuildingId;
+
+    if (!targetBuildingId) {
+      const { data: existingBuildings, error: lookupError } = await client
+        .from("buildings")
+        .select("id,name")
+        .eq("campus_id", campusId);
+      if (lookupError) throw lookupError;
+
+      const matched = (existingBuildings ?? []).find(
+        (item) => item.name.trim().toLowerCase() === cleanLabel.toLowerCase(),
+      );
+
+      if (matched) {
+        targetBuildingId = matched.id;
+      } else {
+        const { data: created, error: createError } = await client
+          .from("buildings")
+          .insert({
+            institution_id: institutionId,
+            campus_id: campusId,
+            name: cleanLabel,
+            code: null,
+            description: "Synced from campus map node",
+            address: null,
+            is_public: true,
+          })
+          .select("id")
+          .single();
+        if (createError) throw createError;
+        targetBuildingId = created.id;
+      }
+    } else {
+      await client
+        .from("buildings")
+        .update({ name: cleanLabel, is_public: true })
+        .eq("id", targetBuildingId)
+        .eq("campus_id", campusId);
+    }
+
+    const { error: updateError } = await client
+      .from("route_nodes")
+      .update({ building_id: targetBuildingId, node_type: "entrance" })
+      .eq("id", nodeId)
+      .eq("campus_id", campusId);
+    if (updateError) throw updateError;
+    return targetBuildingId;
+  }
+
+  const { error: unlinkError } = await client
+    .from("route_nodes")
+    .update({ building_id: null, node_type: "junction" })
+    .eq("id", nodeId)
+    .eq("campus_id", campusId);
+  if (unlinkError) throw unlinkError;
+
+  if (currentBuildingId) {
+    await cleanupBuildingIfUnused(campusId, currentBuildingId);
+  }
+  return null;
+}
+
+export async function syncBuildingLabelOnRename(
+  campusId: string,
+  buildingId: string | null | undefined,
+  nextLabel: string,
+) {
+  if (!buildingId) return;
+  const clean = nextLabel.trim();
+  if (!clean) return;
+  const table = requireSupabase().from("buildings");
+  if (typeof table?.update !== "function") return;
+  await table.update({ name: clean }).eq("id", buildingId).eq("campus_id", campusId);
+}
+
+export async function cleanupBuildingAfterNodeRemoval(
+  campusId: string,
+  buildingId: string | null | undefined,
+) {
+  if (!buildingId) return;
+  await cleanupBuildingIfUnused(campusId, buildingId);
 }

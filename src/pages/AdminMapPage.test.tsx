@@ -10,8 +10,10 @@ const mockDeleteFromEdges = vi.fn().mockResolvedValue({ error: null });
 const mockDeleteToEdges = vi.fn().mockResolvedValue({ error: null });
 const mockInsertNode = vi.fn().mockResolvedValue({ error: null });
 const mockUpdateNode = vi.fn().mockResolvedValue({ error: null });
+const mockSyncNodeBuildingStatus = vi.fn().mockResolvedValue("building-1");
 
 vi.mock("@/services/campus", () => ({
+  cleanupBuildingAfterNodeRemoval: vi.fn().mockResolvedValue(undefined),
   getCampus: vi.fn().mockResolvedValue({
     id: "campus-1",
     institution_id: "inst-1",
@@ -19,6 +21,8 @@ vi.mock("@/services/campus", () => ({
   }),
   getMapImageUrl: vi.fn().mockResolvedValue("https://example.com/map.png"),
   listMapMarkers: vi.fn().mockResolvedValue([]),
+  syncBuildingLabelOnRename: vi.fn().mockResolvedValue(undefined),
+  syncNodeBuildingStatus: (...args: unknown[]) => mockSyncNodeBuildingStatus(...args),
 }));
 
 vi.mock("@/components/MapCanvas", () => ({
@@ -27,11 +31,13 @@ vi.mock("@/components/MapCanvas", () => ({
     onMapClick,
     onMarkerRename,
     onMarkerDelete,
+    onToggleBuilding,
   }: {
     markers: { id: string; label: string }[];
     onMapClick?: (point: { x: number; y: number }) => void;
     onMarkerRename?: (id: string, label: string) => void;
     onMarkerDelete?: (id: string) => void;
+    onToggleBuilding?: (id: string, isBuilding: boolean) => void;
   }) => (
     <div>
       <button onClick={() => onMapClick?.({ x: 0.4, y: 0.6 })} type="button">
@@ -41,6 +47,12 @@ vi.mock("@/components/MapCanvas", () => ({
         <div key={marker.id}>
           <button onClick={() => onMarkerRename?.(marker.id, "North Gate")} type="button">
             Popup rename {marker.label}
+          </button>
+          <button onClick={() => onToggleBuilding?.(marker.id, true)} type="button">
+            Popup declare building {marker.label}
+          </button>
+          <button onClick={() => onToggleBuilding?.(marker.id, false)} type="button">
+            Popup not building {marker.label}
           </button>
           <button onClick={() => onMarkerDelete?.(marker.id)} type="button">
             Popup delete {marker.label}
@@ -183,7 +195,25 @@ describe("MapManagementPage", () => {
       expect(mockUpdateNode).toHaveBeenCalledWith({ label: "North Gate" });
     });
 
+    await user.click(screen.getByRole("button", { name: "Popup declare building Main Gate" }));
+    await waitFor(() => {
+      expect(mockSyncNodeBuildingStatus).toHaveBeenCalledWith(
+        expect.objectContaining({
+          campusId: "campus-1",
+          nodeId: "node-1",
+          isBuilding: true,
+        }),
+      );
+    });
+
+    await user.click(screen.getByRole("button", { name: "Declare as building" }));
+    await waitFor(() => {
+      expect(mockSyncNodeBuildingStatus).toHaveBeenCalledTimes(2);
+    });
+
     await user.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("button", { name: "Building" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Not a building" })).toBeInTheDocument();
     const editInput = screen.getByLabelText("Edit node name");
     await user.clear(editInput);
     await user.type(editInput, "East Gate");

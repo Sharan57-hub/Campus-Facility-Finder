@@ -8,6 +8,8 @@ import { PublicLayout } from "@/layouts/PublicLayout";
 import { requireSupabase } from "@/lib/supabase";
 import {
   AboutPage,
+  AdminLoginPage,
+  AdminRegisterPage,
   CampusLandingRedirect,
   ContactPage,
   ForgotPasswordPage,
@@ -16,6 +18,8 @@ import {
   MapEntryPage,
   RegisterPage,
   ResetPasswordPage,
+  StudentLoginPage,
+  StudentRegisterPage,
 } from "@/pages/PublicPages";
 import {
   AnnouncementsPage,
@@ -51,9 +55,12 @@ function ProtectedWorkspace({
 }) {
   const { campusId = "" } = useParams();
   const { user, memberships, loading } = useAuth();
-  if (loading) return <LoadingState label="Checking your campus access…" />;
-  if (!user) return <Navigate replace to="/login" />;
   const allowedRoles = Array.isArray(role) ? role : [role];
+  if (loading) return <LoadingState label="Checking your campus access…" />;
+  if (!user) {
+    const loginPath = allowedRoles.length === 1 && allowedRoles[0] === "campus_admin" ? "/login/admin" : "/login/student";
+    return <Navigate replace to={loginPath} />;
+  }
   const membership = memberships.find(
     (item) =>
       allowedRoles.includes(item.role) &&
@@ -221,7 +228,11 @@ export function App() {
       <Route element={<MapEntryPage />} path="/map" />
       <Route element={<MapEntryPage />} path="/facilities" />
       <Route element={<LoginPage />} path="/login" />
+      <Route element={<StudentLoginPage />} path="/login/student" />
+      <Route element={<AdminLoginPage />} path="/login/admin" />
       <Route element={<RegisterPage />} path="/register" />
+      <Route element={<StudentRegisterPage />} path="/register/student" />
+      <Route element={<AdminRegisterPage />} path="/register/admin" />
       <Route element={<ForgotPasswordPage />} path="/forgot-password" />
       <Route element={<ResetPasswordPage />} path="/reset-password" />
       <Route element={<AppEntry />} path="/app" />
@@ -229,6 +240,7 @@ export function App() {
 
       <Route element={<PublicCampusPage page={<CampusMapPage />} />} path="/campus/:campusId/map" />
       <Route element={<PublicCampusPage page={<FacilitySearchPage visitor />} />} path="/campus/:campusId/facilities" />
+      <Route element={<PublicCampusPage page={<BuildingsDirectoryPage visitor />} />} path="/campus/:campusId/buildings" />
       <Route element={<PublicCampusPage page={<BuildingDetailsPage visitor />} />} path="/campus/:campusId/buildings/:buildingId" />
       <Route element={<PublicCampusPage page={<DirectionsPage visitor />} />} path="/campus/:campusId/directions" />
       <Route element={<PublicCampusPage page={<AnnouncementsPage />} />} path="/campus/:campusId/announcements" />
