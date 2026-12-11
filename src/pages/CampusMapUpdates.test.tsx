@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CampusMapPage } from "@/pages/CampusPages";
+import { CampusMapPage, DirectionsPage } from "@/pages/CampusPages";
 
 vi.mock("@/features/navigation/analyzeMap", async () => {
   const actual = await vi.importActual<typeof import("@/features/navigation/analyzeMap")>(
@@ -111,13 +111,20 @@ vi.mock("@/lib/supabase", () => ({
   supabase: null,
   requireSupabase: () => ({
     from: () => ({
-      select: () => ({
-        eq: () => ({
+      select: () => {
+        const result = {
           eq: () => ({
-            order: async () => ({ data: [], error: null }),
+            eq: () => ({
+              order: async () => ({ data: [], error: null }),
+            }),
+            then: (resolve: (val: { data: unknown[]; error: null }) => unknown) =>
+              Promise.resolve(resolve({ data: [], error: null })),
           }),
-        }),
-      }),
+          then: (resolve: (val: { data: unknown[]; error: null }) => unknown) =>
+            Promise.resolve(resolve({ data: [], error: null })),
+        };
+        return result;
+      },
     }),
   }),
 }));
@@ -170,6 +177,35 @@ describe("CampusMapPage latest map details for students and visitors", () => {
     await user.click(screen.getByRole("button", { name: "Show AI directions" }));
     await screen.findByText(/Start at Main Gate\./i);
     expect(screen.getAllByText("AI Path Analysis").length).toBeGreaterThanOrEqual(2);
+    expect(Number(screen.getByTestId("map-canvas").getAttribute("data-route-count"))).toBe(3);
+  });
+
+  it("shows Show directions without Accessible route only on DirectionsPage and computes AI path", async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/campus/campus-1/directions"]}>
+          <Routes>
+            <Route element={<DirectionsPage visitor />} path="/campus/:campusId/directions" />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByLabelText("Starting location");
+    expect(screen.queryByText(/Accessible route only/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Plan route" })).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Starting location"), "node-2");
+    await user.selectOptions(screen.getByLabelText("Destination block / location"), "node-1");
+    await user.click(screen.getByRole("button", { name: "Show directions" }));
+
+    await screen.findByText(/Start at Main Gate\./i);
+    expect(screen.getByText("AI Path Analysis")).toBeInTheDocument();
     expect(Number(screen.getByTestId("map-canvas").getAttribute("data-route-count"))).toBe(3);
   });
 });

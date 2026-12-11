@@ -1278,7 +1278,6 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
   const requestedStart = searchParams.get("start") ?? "";
   const [startId, setStartId] = useState("");
   const [destinationId, setDestinationId] = useState("");
-  const [accessibleOnly, setAccessibleOnly] = useState(false);
   const [route, setRoute] = useState<GraphNode[]>([]);
   const [routeSource, setRouteSource] = useState<RouteSource | null>(null);
   const [analyzingFallback, setAnalyzingFallback] = useState(false);
@@ -1333,33 +1332,51 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
     [markerQuery.data?.markers, markerQuery.data?.nodes],
   );
 
-  // Build selectable endpoints: saved route nodes plus any public building/block without a saved node
+  const activeMapNodes = useMemo(
+    () =>
+      (markerQuery.data?.nodes?.length
+        ? (markerQuery.data.nodes as GraphNode[])
+        : data.data?.nodes) ?? [],
+    [data.data?.nodes, markerQuery.data?.nodes],
+  );
+
+  // Build selectable endpoints: published map nodes plus any public building/block without a saved node
   const locationChoices = useMemo(
     () =>
       buildLocationChoices(
-        data.data?.nodes ?? [],
+        activeMapNodes,
         data.data?.buildings ?? [],
         markerQuery.data?.markers ?? [],
       ),
-    [data.data?.buildings, data.data?.nodes, markerQuery.data?.markers],
+    [activeMapNodes, data.data?.buildings, markerQuery.data?.markers],
   );
 
-  async function processRoute(chosenStartId: string, chosenDestinationId: string, onlyAccessible = accessibleOnly) {
+  async function processRoute(chosenStartId: string, chosenDestinationId: string) {
     setErrorText("");
     if (!data.data) {
       setErrorText("Navigation data is unavailable.");
+      return;
+    }
+    if (!chosenStartId || !chosenDestinationId) {
+      setErrorText("Choose both a starting location and a destination.");
+      return;
+    }
+    if (chosenStartId === chosenDestinationId) {
+      setRoute([]);
+      setRouteSource(null);
+      setErrorText("Choose a different starting location and destination.");
       return;
     }
 
     setAnalyzingFallback(true);
     try {
       const result = await computeCampusRoute({
-        nodes: data.data.nodes,
+        nodes: activeMapNodes,
         edges: data.data.edges,
         locationChoices,
         startId: chosenStartId,
         destinationId: chosenDestinationId,
-        accessibleOnly: onlyAccessible,
+        accessibleOnly: false,
         imageUrl: markerQuery.data?.imageUrl,
       });
       setRoute(result.route);
@@ -1378,7 +1395,7 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
   }
 
   useEffect(() => {
-    if (!data.data || !locationChoices.length) return;
+    if (!data.data || markerQuery.isLoading || !locationChoices.length) return;
     const resolvedDest = requestedDestination
       ? resolveDestinationNodeId(requestedDestination, locationChoices, {
           markers: markerQuery.data?.markers,
@@ -1399,15 +1416,15 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
     if (nextStart && nextStart !== startId) setStartId(nextStart);
     if (nextDest && nextDest !== destinationId) setDestinationId(nextDest);
 
-    if (requestedDestination && nextStart && nextDest && route.length === 0 && !analyzingFallback) {
-      void processRoute(nextStart, nextDest, accessibleOnly);
+    if (requestedDestination && nextStart && nextDest && nextStart !== nextDest && route.length === 0 && !analyzingFallback) {
+      void processRoute(nextStart, nextDest);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data.data, locationChoices, requestedDestination, requestedStart, markerQuery.data?.markers]);
+  }, [data.data, markerQuery.isLoading, markerQuery.data?.imageUrl, locationChoices, requestedDestination, requestedStart]);
 
   function calculateRoute(event: FormEvent) {
     event.preventDefault();
-    void processRoute(startId, destinationId, accessibleOnly);
+    void processRoute(startId, destinationId);
   }
 
   const routeMetrics = useMemo(
@@ -1421,19 +1438,47 @@ export function DirectionsPage({ visitor = false }: { visitor?: boolean }) {
 
   return (
     <>
-      <PageTitle title="Walking directions" description="Choose a starting point and destination block to process walking directions from the campus map." />
+      <PageTitle title="Walking directions" description="Choose a starting point and destination to show AI-analyzed walking directions on the campus map." />
       <Card>
         {data.isLoading && <LoadingState label="Loading navigation data…" />}
         {data.error && <ErrorState error={data.error} />}
         {errorText && <ErrorState error={errorText} />}
-        {analyzingFallback && <LoadingState label="Analyzing campus map to process route…" />}
-        {!data.isLoading && !data.error && !locationChoices.length && <EmptyState title="No route data available" description="A campus administrator must upload and analyze a campus map or add buildings." />}
+        {analyzingFallback && <LoadingState label="Analyzing campus map to show directions…" />}
+        {!data.isLoading && !data.error && !locationChoices.length && <EmptyState title="No route data available" description="A campus administrator must upload and publish a campus map or add buildings." />}
         {!!locationChoices.length && (
           <form className="route-form" onSubmit={calculateRoute}>
-            <FormField label="Starting location"><select required onChange={(event) => setStartId(event.target.value)} value={startId}><option value="">Select a start</option>{locationChoices.map((node) => <option key={node.id} value={node.id}>{node.label ?? node.node_type}</option>)}</select></FormField>
-            <FormField label="Destination block / location"><select required onChange={(event) => setDestinationId(event.target.value)} value={destinationId}><option value="">Select a destination</option>{locationChoices.map((node) => <option key={node.id} value={node.id}>{node.label ?? node.node_type}</option>)}</select></FormField>
-            <label className="checkbox-field"><input checked={accessibleOnly} onChange={(event) => setAccessibleOnly(event.target.checked)} type="checkbox" /> Accessible route only</label>
-            <Button disabled={data.isLoading || analyzingFallback} type="submit">Plan route</Button>
+            <FormField label="Starting location">
+              <select onChange={(event) => setStartId(event.target.value)} required value={startId}>
+                <option value="">Select a start</option>
+                {locationChoices.map((node) => <option key={node.id} value={node.id}>{node.label ?? node.node_type}</option>)}
+              </select>
+            </FormField>
+            <FormField label="Destination block / location">
+              <select onChange={(event) => setDestinationId(event.target.value)} required value={destinationId}>
+                <option value="">Select a destination</option>
+                {locationChoices.map((node) => <option key={node.id} value={node.id}>{node.label ?? node.node_type}</option>)}
+              </select>
+            </FormField>
+            <div className="simple-node-row-actions">
+              <Button
+                aria-label="Swap start and destination"
+                disabled={!startId && !destinationId}
+                onClick={() => {
+                  const prevStart = startId;
+                  setStartId(destinationId);
+                  setDestinationId(prevStart);
+                  if (destinationId && prevStart && destinationId !== prevStart) {
+                    void processRoute(destinationId, prevStart);
+                  }
+                }}
+                variant="secondary"
+              >
+                <ArrowLeftRight size={15} aria-hidden="true" /> Swap
+              </Button>
+              <Button disabled={data.isLoading || markerQuery.isLoading || analyzingFallback} type="submit">
+                {analyzingFallback ? "Analyzing…" : "Show directions"}
+              </Button>
+            </div>
           </form>
         )}
         {route.length > 0 && (

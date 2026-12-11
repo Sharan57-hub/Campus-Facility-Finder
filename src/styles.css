@@ -340,7 +340,7 @@ tr:nth-child(even) td { background: #FAFAFA; }
 .metric-card { display: grid; gap: 12px; }
 .metric-card strong { font-size: 1.7rem; color: var(--ink); }
 .chart-frame { height: 290px; }
-.route-form { display: grid; grid-template-columns: 1fr 1fr auto auto; align-items: end; gap: 12px; margin-bottom: 18px; }
+.route-form { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 12px; margin-bottom: 18px; }
 .route-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
 .route-steps { display: grid; gap: 9px; margin: 16px 0; padding-left: 22px; }
 .map-popup-content { display: grid; gap: 8px; min-width: 170px; }
